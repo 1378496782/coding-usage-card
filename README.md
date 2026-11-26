@@ -1,0 +1,335 @@
+# glm-usage-card
+
+飞书签名卡上的 AI 用量。它把本机 ZCode 和 Codex 的 token 用量、近 7 天的 git 代码增删行汇总起来，显示在飞书个人签名的下方，同时提供一个网页面板。
+
+同事打开我的飞书资料卡时，签名下面会多出这样一行：
+
+```
+Last 7 days: 1.92B tokens · code +24,473/-6,506 lines
+```
+
+这是 2026-11-26 的示例值，每次有人看到卡片时现算。
+
+两个入口：
+
+- **签名卡**：全英文的一行标题，内容是近 7 天的 tokens 合计数和代码增删行数。
+- **网页面板**：浏览器打开 `http://<本机内网 IP>:8787`，有三张卡片、一张每日明细表和近 7 天合计。
+
+文中的图是 Mermaid，GitHub、GitLab、Obsidian 能直接显示，VS Code 需要装 Mermaid 预览插件。
+
+## 整体架构
+
+```mermaid
+flowchart TB
+    Colleague["👤 同事的飞书客户端"]
+    Feishu["☁️ 飞书服务器"]
+    Browser["🌐 浏览器<br/>本人或内网同事"]
+
+    subgraph Mac["本机，两个进程由 launchd 常驻"]
+        Preview["⚙️ feishu_link_preview.py<br/>飞书链接预览回调"]
+        Panel["⚙️ server.py 的网页面板<br/>监听 0.0.0.0:8787"]
+        Collect["⚡ server.py 的 collect()<br/>采集数据，缓存 60 秒<br/>两个进程各有一份"]
+    end
+
+    subgraph Data["本机数据，全部只读"]
+        ZCode[("💾 ZCode 用量库<br/>~/.zcode/cli/db/db.sqlite")]
+        Codex["📁 Codex 会话文件<br/>~/.codex 下的 *.jsonl"]
+        Git["🌳 git 仓库<br/>~/Projects 下 4 层以内"]
+    end
+
+    Colleague -->|"打开资料卡"| Feishu
+    Feishu <-->|"WebSocket 长连接<br/>推事件，回标题"| Preview
+    Browser -->|"HTTP GET /"| Panel
+    Preview -->|"import"| Collect
+    Panel -->|"调用"| Collect
+    Collect -->|"调用次数、tokens"| ZCode
+    Collect -->|"每次请求的 tokens"| Codex
+    Collect -->|"提交数、增删行"| Git
+
+    classDef feishu fill:#FFD8A8,stroke:#333,stroke-width:2px,color:#000
+    classDef service fill:#90EE90,stroke:#333,stroke-width:2px,color:darkgreen
+    classDef store fill:#E6E6FA,stroke:#333,stroke-width:2px,color:darkblue
+    classDef viewer fill:#87CEEB,stroke:#333,stroke-width:2px,color:darkblue
+    class Colleague,Feishu feishu
+    class Preview,Panel,Collect service
+    class ZCode,Codex,Git store
+    class Browser viewer
+```
+
+这张图里有三个设计上的取舍：
+
+1. **签名里的链接只是个触发器。** 飞书不去抓这个网址，卡上的字是本机服务通过长连接主动回给飞书的。所以本机不需要公网地址，也不用把任何端口开到外网。
+2. **数据只在本机读。** 三个数据源都是以只读方式打开的，离开本机的只有回给飞书的那一行标题。
+3. **两个进程，一份代码。** `feishu_link_preview.py` 直接 `import server`，复用它的 `get_data()`。但两个进程各持有一份 60 秒缓存，改了代码两个都要重启。
+
+## 签名卡那一行是怎么出来的
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Colleague as 👤 同事
+    participant Feishu as ☁️ 飞书服务器
+    participant Preview as ⚙️ 预览回调进程
+    participant Sources as 💾 本机数据源
+
+    Colleague ->> Feishu: 打开我的资料卡
+    Feishu -) Preview: 长连接推送 url.preview.get
+    activate Preview
+    alt 60 秒缓存未过期
+        Preview ->> Preview: get_data() 直接用上次结果
+    else 缓存已过期
+        Preview ->> Sources: collect()
+        activate Sources
+        Sources -->> Preview: 采集结果
+        deactivate Sources
+    end
+    Preview -->> Feishu: 返回那一行标题
+    deactivate Preview
+    Feishu -->> Colleague: 在签名下方显示
+```
+
+对照上图：
+
+1. 我在飞书签名里放一个链接。
+2. 同事打开我的资料卡。飞书要为签名里的链接生成预览，把 `url.preview.get` 事件推给应用。
+3. 本机的 `feishu_link_preview.py` 收到事件。这条连接是本机启动时主动向飞书发起的 WebSocket 长连接，断线由 SDK 自动重连。
+4. 处理函数 `on_url_preview` 调 `get_data()`。距上次采集不超过 60 秒就用内存里的结果，超过才跑一次 `collect()`。
+5. 用结果拼出标题，放进回调响应的 `inline.i18n_title` 返回。`zh_cn` 和 `en_us` 两个键填的是同一句，因为查看者的客户端语言不确定。
+6. 飞书把这一行显示在签名下方。
+
+几个细节：
+
+- **出错时**：`get_data()` 抛异常，标题换成 `Usage service unavailable (异常类型)`，回调照常返回，飞书那边不会等到超时。
+- **时间要求**：代码注释里按“飞书要求 3 秒内返回”设计。缓存没过期时回调只读内存；过期后的第一次回调要现场采集，2026-11-26 实测 `collect()` 约 1 秒，其中读 Codex 文件 0.13 秒。仓库很多或 git 卡顿时有超过的可能。
+- **回调不看网址**：代码不检查事件里的 URL，任何链接都会得到同样的标题。签名里写哪个域名，取决于飞书开放平台上给应用配的链接预览规则，那部分配置不在本仓库里。目前日志里出现的地址是 `glm-usage.aminer.cn`，它本身不承载本项目的页面，直接访问会被 301 到 AMiner 首页（2026-11-26 实测）。
+
+## 数据从哪来，怎么算
+
+```mermaid
+flowchart TD
+    Start(["collect() 开始"]) --> QZ["💾 查 ZCode 用量库"]
+    Start --> QG["🌳 跑 git log"]
+    Start --> QC["📁 扫 Codex 会话文件"]
+
+    QZ -->|"今天"| Today["今日调用次数、今日 tokens<br/>只有 ZCode"]
+    QZ -->|"今天和前 6 天，按天"| Days["每日明细 days<br/>tokens 和调用次数：<br/>只有 ZCode"]
+    QG -->|"近 7×24 小时，按天"| GitStat["每天的提交数<br/>新增行、删除行"]
+    GitStat -->|"并入对应日期"| Days
+    GitStat -->|"求和"| Week["近 7 天合计 week<br/>ZCode + Codex"]
+    Days -->|"求和"| Week
+    QC -->|"今天和前 6 天<br/>只有合计，不分天"| Week
+
+    Today --> Out(["写进缓存，保留 60 秒"])
+    Days --> Out
+    Week --> Out
+
+    classDef source fill:#E6E6FA,stroke:#333,stroke-width:2px,color:darkblue
+    classDef result fill:#90EE90,stroke:#333,stroke-width:2px,color:darkgreen
+    classDef terminal fill:#87CEEB,stroke:#333,stroke-width:2px,color:darkblue
+    class QZ,QG,QC source
+    class Today,Days,GitStat,Week result
+    class Start,Out terminal
+```
+
+`collect()` 从三个地方取数，产出三块结果。每块结果含什么，是这张图最需要记住的地方：
+
+| 结果 | 含什么 | 时间窗口 |
+|---|---|---|
+| 今日调用次数、今日 tokens | 只有 ZCode | 北京时间的今天 |
+| 每日明细 `days` | ZCode 的调用次数和 tokens，git 的提交数和增删行 | 今天和前 6 天，按北京时间的自然日 |
+| 近 7 天合计 `week` | 每日明细求和，再加上 Codex 的请求次数和 tokens | tokens 同上；git 部分是近 7×24 小时的滚动窗口 |
+
+所以近 7 天合计会比每日明细各行的和大，多出来的就是 Codex。Codex 只进合计，不分天。
+
+各项口径：
+
+- **tokens**：两边算法一致，都是输入（含缓存命中的部分）加输出。ZCode 取用量库的 `computed_total_tokens` 列，2026-11-26 核对全表 14637 行都等于 `input_tokens + output_tokens`；Codex 取会话文件里的 `usage.total_tokens`。按当天的近 7 天数据，两边缓存命中的输入都占九成以上，数字的大头是重复读到的上下文，不是新生成的内容。
+- **“近 7 天”**：tokens 按“今天和前 6 个自然日”，北京时间零点换天。git 不同，用的是 `--since "7 days ago"`，即现在往前 168 小时，日期按系统时区标。两者只是大致重合。
+- **git 的范围**：`~/Projects` 下 4 层以内的仓库，只认 `.git` 目录。统计所有分支，不分作者。二进制文件不计行数。
+- **ZCode 用量库**：`~/.zcode/cli/db/db.sqlite` 的 `model_usage` 表，一条记录对应一次模型请求。以只读方式打开；`started_at` 是毫秒时间戳，加 8 小时后取日期。
+- **缓存**：进程内存里的一个字典，保留 60 秒。没有加锁，两个请求同时撞上过期时最多各算一遍，结果一样。
+
+## Codex 用量怎么读
+
+```mermaid
+flowchart TD
+    A(["逐个打开 Codex 会话文件 *.jsonl"]) --> B["窗口开始后有写入？"]
+    B -->|"没有"| Skip["不读这个文件"]
+    B -->|"有"| L["逐行读取"]
+    L --> C["这一行含 token_usage_record？"]
+    C -->|"不含"| Next["看下一行"]
+    C -->|"含"| D["JSON 解析成功，<br/>且类型确实是它？"]
+    D -->|"否"| Next
+    D -->|"是"| E["北京时间下在 7 天窗口内，且没重复？"]
+    E -->|"否"| Next
+    E -->|"是"| F["计入当天<br/>请求次数加 1，tokens 累加"]
+    F --> Next
+    Next --> C
+
+    classDef decision fill:#FFE66D,stroke:#333,stroke-width:2px,color:#000
+    classDef action fill:#90EE90,stroke:#333,stroke-width:2px,color:darkgreen
+    classDef terminal fill:#87CEEB,stroke:#333,stroke-width:2px,color:darkblue
+    classDef skipped fill:#FFB6C1,stroke:#DC143C,stroke-width:2px,color:#000
+    class B,C,D,E decision
+    class L,F,Next action
+    class A terminal
+    class Skip skipped
+```
+
+Codex 把每个会话写成一个 JSONL 文件，一行一个事件：
+
+- 进行中的会话：`~/.codex/sessions/<年>/<月>/<日>/rollout-*.jsonl`
+- 归档的会话：`~/.codex/archived_sessions/`
+
+每次模型请求会追加一行用量记录。下面节选自真实文件，省略了线程等字段：
+
+```json
+{"timestamp": "2026-11-26T08:35:01.426Z", "type": "token_usage_record",
+ "payload": {"response_id": "…",
+             "usage": {"input_tokens": 33039, "cached_input_tokens": 0,
+                       "output_tokens": 266, "reasoning_output_tokens": 0,
+                       "total_tokens": 33305}}}
+```
+
+`codex_daily()` 读这些文件的步骤，对应上图：
+
+1. **先筛文件。** 修改时间早于窗口开始（留 2 分钟余量）的文件不读。会话文件会越积越多，这样不用碰很久没动过的那些。
+2. **再粗筛行。** 只对含 `token_usage_record` 字样的行做 JSON 解析。字样是在字节上找的，不先解码整个文件。
+3. **确认类型。** 解析出来的 `type` 必须正好是 `token_usage_record`，防止别的内容里恰好带着这个词。
+4. **换算并去重。** 文件里的 `timestamp` 是 UTC，加 8 小时后归到北京时间的日期，早于窗口的不算。`response_id` 记进集合，同一次请求出现两行也只算一次。
+5. **计入。** 当天的请求次数加 1，tokens 加上 `usage.total_tokens`。
+
+两个要注意的地方：
+
+- **不用 `token_count` 事件。** 同一个文件里还有 `token_count` 事件，带着“本次用量”，看起来更省事。但同一次请求的“本次用量”会被重复上报，全部相加会虚高，2026-11-26 实测是 176.6M，而逐条相加是 173.3M。所以只认 `token_usage_record`。
+- **读不出就跳过。** 单行解析失败只跳过那一行，文件末尾可能正在写入。读文件或取字段出错，就放弃这个文件剩下的部分。函数本身不抛异常，不会拖垮另外两路数据。
+
+## 数字怎么显示
+
+- **token 单位**：`server.py` 的 `fmt_tokens`。不足 1000M 按百万显示，如 `999.9M`；满 1000M 换算成十亿，保留两位，如 `1.55B`。签名标题和网页面板共用它。
+- **签名标题**：`Last 7 days: {近 7 天 tokens} tokens · code +{新增行}/-{删除行} lines`。
+- **网页面板**：页面是中文的。`<title>` 和 `og:title` 用今日数字，`og:description` 用近 7 天数字，这两组元信息是给只会抓网页的链接预览用的。页面每 60 秒自动刷新。
+
+## 运行与维护
+
+运行环境是 macOS，Python 3.9 的虚拟环境，第三方依赖只有飞书 SDK `lark-oapi`。
+
+| 服务 | 入口 | 作用 | 日志 |
+|---|---|---|---|
+| `com.zhangfuwei.glm-usage-server` | `server.py` | 网页面板，监听 `0.0.0.0:8787` | `logs/server.log` |
+| `com.zhangfuwei.glm-feishu-preview` | `feishu_link_preview.py` | 飞书链接预览回调 | `logs/preview.log` |
+
+两个服务都由 launchd 管理，plist 在 `~/Library/LaunchAgents/`。都设了 `RunAtLoad` 和 `KeepAlive`，登录即启动，进程退出会被自动拉起。
+
+常用命令：
+
+```bash
+cd ~/Projects/glm-usage-card
+
+# 查本机内网 IP，拼出网页面板的地址
+ipconfig getifaddr en0
+
+# 两个服务在不在运行（前面有 PID 就是在运行）
+launchctl list | grep com.zhangfuwei.glm
+
+# 本地试跑：近 7 天合计
+.venv/bin/python -B -c "import server; print(server.get_data()['week'])"
+
+# 本地试跑：飞书回调最后返回的那一行
+.venv/bin/python -B -c "import feishu_link_preview as p; print(p.on_url_preview(None).inline.i18n_title['zh_cn'])"
+
+# 单独看 Codex 近 7 天按天的数
+.venv/bin/python -B -c "import server; print(server.codex_daily(7))"
+
+# 改完代码必须重启才生效，两个进程都要
+launchctl kickstart -k gui/$(id -u)/com.zhangfuwei.glm-usage-server
+launchctl kickstart -k gui/$(id -u)/com.zhangfuwei.glm-feishu-preview
+
+# 看日志
+tail -n 20 logs/preview.log
+```
+
+第二条试跑命令会先打一条 LibreSSL 的警告，来自飞书 SDK，不影响结果。`-B` 是为了不往目录里写 `__pycache__`。
+
+从零部署：
+
+1. 代码放到 `~/Projects/glm-usage-card`。
+2. 建环境：`python3 -m venv .venv && .venv/bin/pip install lark-oapi==1.7.5`。
+3. 写 `.env`，两行：`LARK_APP_ID=…` 和 `LARK_APP_SECRET=…`。
+4. 在飞书开放平台给应用开通链接预览，让签名里的链接命中应用的预览规则。这一步在开放平台后台完成，不在仓库里。
+5. 把两个 plist 放进 `~/Library/LaunchAgents/`，执行 `launchctl bootstrap gui/$(id -u) <plist 路径>`。
+6. 把链接写进飞书签名，打开自己的资料卡验证。
+
+<details>
+<summary>展开一个 plist 示例</summary>
+
+另一个只有 `Label`、脚本路径和日志路径不同。
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.zhangfuwei.glm-usage-server</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/zhangfuwei/Projects/glm-usage-card/.venv/bin/python</string>
+    <string>/Users/zhangfuwei/Projects/glm-usage-card/server.py</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+  <key>KeepAlive</key><true/>
+  <key>StandardOutPath</key><string>/Users/zhangfuwei/Projects/glm-usage-card/logs/server.log</string>
+  <key>StandardErrorPath</key><string>/Users/zhangfuwei/Projects/glm-usage-card/logs/server.log</string>
+</dict>
+</plist>
+```
+
+</details>
+
+## 目录结构
+
+```
+glm-usage-card/
+├── server.py                # 采集数据 + 网页面板
+├── feishu_link_preview.py   # 飞书链接预览回调
+├── .env                     # 飞书应用凭证，只放本机
+├── .venv/                   # Python 3.9 虚拟环境
+├── logs/
+│   ├── server.log
+│   └── preview.log          # 长连接日志，以及每次回调的查看者和返回的标题
+└── .zcode-site/             # 静态说明页的部署包，不在数据链路上
+    └── stage/
+        ├── index.html
+        ├── start.sh
+        └── static-server.mjs
+```
+
+`.zcode-site.json` 是那份静态说明页在 ZCode Sites 上的站点信息。
+
+## 排查
+
+| 现象 | 先看哪里 |
+|---|---|
+| 卡片上没有预览 | `logs/preview.log` 里有没有 `connected to wss://`。没有就是长连接没连上，查凭证和网络 |
+| 卡片上的数字不更新 | 日志里有没有新的 `[回调]` 行。有，说明新标题已经返回给飞书 |
+| 标题变成 `Usage service unavailable` | 括号里是异常类型。跑上面的试跑命令，看完整报错 |
+| 面板打不开 | `curl -i http://127.0.0.1:8787/`。返回 503 表示采集失败 |
+| 近 7 天合计突然少一截 | 可能是 Codex 那部分变成了 0。单独跑 `codex_daily(7)` 看结果 |
+| 改完代码还是老样子 | 改的如果是 `server.py`，两个进程都要重启 |
+
+## 已知限制
+
+- **只看得到本机。** 在别的电脑上用的 ZCode 或 Codex，不会出现在这里。
+- **依赖 Codex 的内部格式。** `token_usage_record` 如果在升级后改了名字，Codex 这部分会悄悄变成 0，不会报错。
+- **面板没有鉴权。** 监听 `0.0.0.0:8787`，同一个网络里能连到这个端口的人都能看到面板。
+- **静态说明页里的内网地址会过期。** `.zcode-site/stage/index.html` 写死了一个内网 IP，而本机的 IP 会变，2026-11-26 已经和页面上的不一样。
+- **有几样不该提交到 git。** `.env` 是应用密钥；`logs/` 里有查看者的 open_id 和长连接地址参数；`.venv/` 是整个虚拟环境。
+
+## 演进
+
+| 日期 | 做了什么 |
+|---|---|
+| 2026-11-11 | 第一版 `server.py`：本机面板页面，带 `og:title` 等元信息，按文件头注释，当时的思路是让飞书抓页面时读到实时数字。数据是 ZCode 用量库和 git 提交两路。同晚打包了静态说明页 |
+| 2026-11-12 | 改为主动回调：新增 `feishu_link_preview.py`，用长连接接收链接预览事件并直接返回标题。两个进程交给 launchd 常驻，当天 10:32 首次连上 |
+| 2026-11-25 | token 满 1000M 时显示为 B |
+| 2026-11-26 | 近 7 天合计并入 Codex 用量；签名标题改成全英文的一个合并数字 |
