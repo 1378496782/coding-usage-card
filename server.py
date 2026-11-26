@@ -4,7 +4,7 @@
 数据源:
   - ~/.zcode/cli/db/db.sqlite 的 model_usage 表（调用次数 / token 总量）
   - ~/.codex 下的 Codex 会话记录（近 7 天合计里的 Codex 用量）
-  - ~/Projects 下所有 git 仓库的提交统计（代码增删行数）
+  - 本机 git 仓库的提交统计（代码增删行数），找哪些仓库见 find_repos()
 
 用法: 飞书个性签名里放本服务 URL，链接预览卡片显示实时数字。
 页面带 og:title 等元信息，签名预览渲染的就是这些实时数字。
@@ -20,6 +20,12 @@ from pathlib import Path
 DB = Path.home() / ".zcode/cli/db/db.sqlite"
 CODEX = Path.home() / ".codex"
 PROJECTS = Path.home() / "Projects"
+# ~/Projects 之外，AI 工具放工作树和草稿的地方，提交可能落在别的仓库里
+WORK_ROOTS = [
+    Path.home() / ".codex" / "worktrees",   # Codex 的工作树
+    Path.home() / ".zcode" / "worktrees",   # ZCode 的工作树
+    Path.home() / ".zcode" / "workspace",   # ZCode 的草稿工作区
+]
 PORT = 8787
 TZ = 28800  # UTC+8
 CACHE_TTL = 60  # 数据缓存秒数
@@ -36,19 +42,45 @@ def q_one(sql: str):
     return q_all(sql)[0]
 
 
+def find_repos(groups=None) -> list:
+    """要统计的仓库主目录，已去重
+
+    每组里找一个 .git，最多看 4 层。.git 是目录，这里就是仓库本身；是文件，
+    说明这里是别处某个仓库的工作树，提交记录存在主仓库里，所以顺着它找到主仓库
+    再统计。主仓库在 ~/Projects 之外时，不这样做就会漏掉工作树里的提交。
+    同一仓库的多个工作树只算一次。
+    """
+    repos = set()
+    for roots in groups or [[PROJECTS], [p for p in WORK_ROOTS if p.is_dir()]]:
+        try:
+            dots = subprocess.run(
+                ["find", *map(str, roots), "-maxdepth", "4", "-name", ".git"],
+                capture_output=True, text=True, timeout=20,
+            ).stdout.splitlines()
+        except Exception:
+            continue
+        for dot in dots:
+            repo = Path(dot).parent
+            if Path(dot).is_file():
+                try:
+                    common = subprocess.run(
+                        ["git", "-C", str(repo), "rev-parse",
+                         "--path-format=absolute", "--git-common-dir"],
+                        capture_output=True, text=True, timeout=20,
+                    ).stdout.strip()
+                except Exception:
+                    continue
+                if not common:  # 指向的主仓库已经不在了
+                    continue
+                repo = Path(common).parent
+            repos.add(str(repo.resolve()))  # 统一成真实路径，否则软链接会让同一仓库出现两种写法
+    return sorted(repos)
+
+
 def git_daily(days: int) -> dict:
     """近 N 天各日代码增删行数 {日期: (提交数, 新增, 删除)}"""
     stats: dict[str, list] = {}
-    try:
-        repos = subprocess.run(
-            ["find", str(PROJECTS), "-maxdepth", "4", "-name", ".git",
-             "-type", "d"],
-            capture_output=True, text=True, timeout=20,
-        ).stdout.splitlines()
-    except Exception:
-        repos = []
-    for gitdir in repos:
-        repo = gitdir[: -len("/.git")]
+    for repo in find_repos():
         try:
             out = subprocess.run(
                 ["git", "-C", repo, "log", "--all",

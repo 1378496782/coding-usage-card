@@ -1,4 +1,4 @@
-# glm-usage-card
+# coding-usage-card
 
 飞书签名卡上的 AI 用量。它把本机 ZCode 和 Codex 的 token 用量、近 7 天的 git 代码增删行汇总起来，显示在飞书个人签名的下方，同时提供一个网页面板。
 
@@ -34,7 +34,7 @@ flowchart TB
     subgraph Data["本机数据，全部只读"]
         ZCode[("💾 ZCode 用量库<br/>~/.zcode/cli/db/db.sqlite")]
         Codex["📁 Codex 会话文件<br/>~/.codex 下的 *.jsonl"]
-        Git["🌳 git 仓库<br/>~/Projects 下 4 层以内"]
+        Git["🌳 git 仓库<br/>~/Projects、工作树、<br/>草稿区"]
     end
 
     Colleague -->|"打开资料卡"| Feishu
@@ -145,7 +145,7 @@ flowchart TD
 
 - **tokens**：两边算法一致，都是输入（含缓存命中的部分）加输出。ZCode 取用量库的 `computed_total_tokens` 列，2026-11-26 核对全表 14637 行都等于 `input_tokens + output_tokens`；Codex 取会话文件里的 `usage.total_tokens`。按当天的近 7 天数据，两边缓存命中的输入都占九成以上，数字的大头是重复读到的上下文，不是新生成的内容。
 - **“近 7 天”**：tokens 按“今天和前 6 个自然日”，北京时间零点换天。git 不同，用的是 `--since "7 days ago"`，即现在往前 168 小时，日期按系统时区标。两者只是大致重合。
-- **git 的范围**：`~/Projects` 下 4 层以内的仓库，只认 `.git` 目录。统计所有分支，不分作者。二进制文件不计行数。
+- **git 的范围**：找仓库看四处，每处最多看 4 层。四处是 `~/Projects`、Codex 的工作树 `~/.codex/worktrees`、ZCode 的工作树 `~/.zcode/worktrees`、ZCode 的草稿区 `~/.zcode/workspace`。4 层限制的是仓库根目录的位置，仓库找到之后，里面多深的文件提交了都算。工作树的 `.git` 是个文件，提交记录在主仓库里，所以顺着它找到主仓库再统计，主仓库在 `~/Projects` 之外也不会漏。同一仓库有多个工作树只算一次。统计所有分支，不分作者，二进制文件不计行数。
 - **ZCode 用量库**：`~/.zcode/cli/db/db.sqlite` 的 `model_usage` 表，一条记录对应一次模型请求。以只读方式打开；`started_at` 是毫秒时间戳，加 8 小时后取日期。
 - **缓存**：进程内存里的一个字典，保留 60 秒。没有加锁，两个请求同时撞上过期时最多各算一遍，结果一样。
 
@@ -221,10 +221,12 @@ Codex 把每个会话写成一个 JSONL 文件，一行一个事件：
 
 两个服务都由 launchd 管理，plist 在 `~/Library/LaunchAgents/`。都设了 `RunAtLoad` 和 `KeepAlive`，登录即启动，进程退出会被自动拉起。
 
+服务名里的 `glm-` 是沿用下来的旧名。目录在 2026-11-26 改成了 `coding-usage-card`，而改服务名等于换一个服务，所以名字没动。
+
 常用命令：
 
 ```bash
-cd ~/Projects/glm-usage-card
+cd ~/Projects/coding-usage-card
 
 # 查本机内网 IP，拼出网页面板的地址
 ipconfig getifaddr en0
@@ -241,9 +243,17 @@ launchctl list | grep com.zhangfuwei.glm
 # 单独看 Codex 近 7 天按天的数
 .venv/bin/python -B -c "import server; print(server.codex_daily(7))"
 
+# 看哪些仓库会被统计
+.venv/bin/python -B -c "import server; print('\n'.join(server.find_repos()))"
+
 # 改完代码必须重启才生效，两个进程都要
 launchctl kickstart -k gui/$(id -u)/com.zhangfuwei.glm-usage-server
 launchctl kickstart -k gui/$(id -u)/com.zhangfuwei.glm-feishu-preview
+
+# 改了 plist 本身（路径、日志位置）时要重新登记，kickstart 不会重读 plist
+# 注销后紧接着登记，可能因为旧的还没拆干净而报 Input/output error，隔一两秒重试即可
+launchctl bootout gui/$(id -u)/com.zhangfuwei.glm-usage-server && sleep 2 && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.zhangfuwei.glm-usage-server.plist
+launchctl bootout gui/$(id -u)/com.zhangfuwei.glm-feishu-preview && sleep 2 && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.zhangfuwei.glm-feishu-preview.plist
 
 # 看日志
 tail -n 20 logs/preview.log
@@ -253,7 +263,7 @@ tail -n 20 logs/preview.log
 
 从零部署：
 
-1. 代码放到 `~/Projects/glm-usage-card`。
+1. 代码放到 `~/Projects/coding-usage-card`。
 2. 建环境：`python3 -m venv .venv && .venv/bin/pip install lark-oapi==1.7.5`。
 3. 写 `.env`，两行：`LARK_APP_ID=…` 和 `LARK_APP_SECRET=…`。
 4. 在飞书开放平台给应用开通链接预览，让签名里的链接命中应用的预览规则。这一步在开放平台后台完成，不在仓库里。
@@ -273,13 +283,13 @@ tail -n 20 logs/preview.log
   <key>Label</key><string>com.zhangfuwei.glm-usage-server</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/Users/zhangfuwei/Projects/glm-usage-card/.venv/bin/python</string>
-    <string>/Users/zhangfuwei/Projects/glm-usage-card/server.py</string>
+    <string>/Users/zhangfuwei/Projects/coding-usage-card/.venv/bin/python</string>
+    <string>/Users/zhangfuwei/Projects/coding-usage-card/server.py</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>/Users/zhangfuwei/Projects/glm-usage-card/logs/server.log</string>
-  <key>StandardErrorPath</key><string>/Users/zhangfuwei/Projects/glm-usage-card/logs/server.log</string>
+  <key>StandardOutPath</key><string>/Users/zhangfuwei/Projects/coding-usage-card/logs/server.log</string>
+  <key>StandardErrorPath</key><string>/Users/zhangfuwei/Projects/coding-usage-card/logs/server.log</string>
 </dict>
 </plist>
 ```
@@ -289,10 +299,13 @@ tail -n 20 logs/preview.log
 ## 目录结构
 
 ```
-glm-usage-card/
+coding-usage-card/
 ├── server.py                # 采集数据 + 网页面板
 ├── feishu_link_preview.py   # 飞书链接预览回调
+├── menubar.py               # 菜单栏图标的数据脚本，配合 SwiftBar 使用
+├── README.md
 ├── .env                     # 飞书应用凭证，只放本机
+├── .gitignore
 ├── .venv/                   # Python 3.9 虚拟环境
 ├── logs/
 │   ├── server.log
@@ -316,10 +329,12 @@ glm-usage-card/
 | 面板打不开 | `curl -i http://127.0.0.1:8787/`。返回 503 表示采集失败 |
 | 近 7 天合计突然少一截 | 可能是 Codex 那部分变成了 0。单独跑 `codex_daily(7)` 看结果 |
 | 改完代码还是老样子 | 改的如果是 `server.py`，两个进程都要重启 |
+| 改名或移动目录后服务起不来 | plist 里写的是绝对路径，不会自己跟着变。改完 plist 要注销再重新登记，见上面的命令 |
 
 ## 已知限制
 
 - **只看得到本机。** 在别的电脑上用的 ZCode 或 Codex，不会出现在这里。
+- **别处的仓库找不到。** 既不在上面说的四处的 4 层以内，也不是那些工作树所属的仓库（比如直接放在 `~/Documents` 下的仓库），不会被统计。
 - **依赖 Codex 的内部格式。** `token_usage_record` 如果在升级后改了名字，Codex 这部分会悄悄变成 0，不会报错。
 - **面板没有鉴权。** 监听 `0.0.0.0:8787`，同一个网络里能连到这个端口的人都能看到面板。
 - **静态说明页里的内网地址会过期。** `.zcode-site/stage/index.html` 写死了一个内网 IP，而本机的 IP 会变，2026-11-26 已经和页面上的不一样。
@@ -333,3 +348,5 @@ glm-usage-card/
 | 2026-11-12 | 改为主动回调：新增 `feishu_link_preview.py`，用长连接接收链接预览事件并直接返回标题。两个进程交给 launchd 常驻，当天 10:32 首次连上 |
 | 2026-11-25 | token 满 1000M 时显示为 B |
 | 2026-11-26 | 近 7 天合计并入 Codex 用量；签名标题改成全英文的一个合并数字 |
+| 2026-11-26 | 目录改名为 `coding-usage-card`，plist 和本文里的路径跟着改，服务名保持原样 |
+| 2026-11-26 | git 统计范围从只看 `~/Projects` 扩大到四处，工作树归到主仓库，同一仓库只算一次 |
