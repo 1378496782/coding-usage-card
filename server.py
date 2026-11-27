@@ -10,6 +10,8 @@
 
 用法: 飞书个性签名里放本服务 URL，链接预览卡片显示实时数字。
 页面带 og:title 等元信息，签名预览渲染的就是这些实时数字。
+菜单栏图标点开的图表页也在这个服务上：/chart 是页面，/data.json 是它的数据，
+两者只允许本机访问。
 """
 import calendar
 import json
@@ -18,7 +20,9 @@ import subprocess
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlsplit
 
+HERE = Path(__file__).resolve().parent
 DB = Path.home() / ".zcode/cli/db/db.sqlite"
 CODEX = Path.home() / ".codex"
 CLAUDE = Path.home() / ".claude" / "projects"
@@ -37,17 +41,21 @@ WORK_ROOTS = [
 PORT = 8787
 TZ = 28800  # UTC+8
 CACHE_TTL = 60  # 数据缓存秒数
+USAGE_DAYS = 30  # 图表数据覆盖的天数
+CHART = HERE / "chart.html"
+STATIC = HERE / "static"
 
 _cache = {"ts": 0.0, "data": None}
+_usage_cache = {"ts": 0.0, "data": None}
 
 
-def q_all(sql: str):
+def q_all(sql: str, params=()):
     with sqlite3.connect(f"file:{DB}?mode=ro", uri=True) as con:
-        return con.execute(sql).fetchall()
+        return con.execute(sql, params).fetchall()
 
 
-def q_one(sql: str):
-    return q_all(sql)[0]
+def q_one(sql: str, params=()):
+    return q_all(sql, params)[0]
 
 
 def find_repos(groups=None) -> list:
@@ -133,23 +141,57 @@ def local_day(iso_utc: str) -> int:
     return day_number(calendar.timegm(time.strptime(iso_utc[:19], "%Y-%m-%dT%H:%M:%S")))
 
 
-def add_usage(stats: dict, day_no: int, tokens: int):
-    """往 {日期: [请求次数, token 合计]} 里记一次请求"""
-    day = time.strftime("%Y-%m-%d", time.gmtime(day_no * 86400))
-    stats.setdefault(day, [0, 0])
-    stats[day][0] += 1
-    stats[day][1] += tokens
+def summarize(items, first_day, split=False) -> dict:
+    """把 [(天序号, 非缓存输入, 缓存读, 缓存写, 输出)] 汇总成 {日期: [...]}
 
-
-def codex_daily(days: int, root: Path = CODEX, now=None) -> dict:
-    """Codex 近 N 天各日用量 {日期: [请求次数, token 合计]}
-
-    每次模型请求在会话文件里记一行 token_usage_record，usage.total_tokens 是
-    输入（含缓存）+ 输出，与 model_usage 的 computed_total_tokens 同口径。
-    同文件里的 token_count 事件会把同一次请求重复上报，不能用。
+    窗口外的天不算。每项默认是 [请求次数, token 合计]，与 model_usage 的
+    computed_total_tokens 同口径（输入含缓存读写 + 输出）；split 为真时是
+    [请求次数, 非缓存输入, 缓存读, 缓存写, 输出]。
     """
-    first_day, mtime_from = window_start(days, now)
     stats: dict[str, list] = {}
+    for day_no, *usage in items:
+        if day_no < first_day:
+            continue
+        day = time.strftime("%Y-%m-%d", time.gmtime(day_no * 86400))
+        row = stats.setdefault(day, [0] * (5 if split else 2))
+        row[0] += 1
+        if split:
+            for i, tokens in enumerate(usage, 1):
+                row[i] += tokens
+        else:
+            row[1] += sum(usage)
+    return stats
+
+
+def zcode_daily(days: int, now=None, split=False) -> dict:
+    """ZCode 近 N 天各日用量 {日期: [...]}，每项的含义见 summarize()
+
+    取自用量库的 model_usage 表。这张表的 input_tokens 已经把缓存读写算在
+    里面，computed_total_tokens = input_tokens + output_tokens（2026-11-27
+    核对全表 15091 行都成立），所以非缓存输入要把两项缓存减掉。
+    """
+    first_day, _ = window_start(days, now)
+    since = time.strftime("%Y-%m-%d", time.gmtime(first_day * 86400))
+    parts = ("input_tokens - cache_read_input_tokens - cache_creation_input_tokens",
+             "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
+    cols = [f"SUM({c})" for c in parts] if split else ["SUM(computed_total_tokens)"]
+    rows = q_all(
+        f"SELECT date(started_at/1000 + {TZ}, 'unixepoch') AS d, COUNT(*), "
+        f"{', '.join(cols)} FROM model_usage WHERE d >= ? GROUP BY d ORDER BY d",
+        (since,))
+    return {d: [reqs] + [v or 0 for v in totals] for d, reqs, *totals in rows}
+
+
+def codex_items(root: Path, first_day: int, mtime_from: float) -> list:
+    """Codex 的用量 [(天序号, 非缓存输入, 缓存读, 缓存写, 输出)]
+
+    每次模型请求在会话文件里记一行 token_usage_record。usage.input_tokens 已经
+    把缓存读写算在里面，total_tokens = input_tokens + output_tokens（2026-11-27
+    核对全部 1714 条都成立），所以非缓存输入要把两项缓存减掉，与 model_usage 的
+    computed_total_tokens 同口径。同文件里的 token_count 事件会把同一次请求
+    重复上报，不能用。
+    """
+    items = []
     seen: set = set()  # response_id，同一次请求记了两行也只算一次
     for sub in ("sessions", "archived_sessions"):
         for path in (root / sub).rglob("*.jsonl"):
@@ -173,22 +215,32 @@ def codex_daily(days: int, root: Path = CODEX, now=None) -> dict:
                             continue
                         if rid:
                             seen.add(rid)
-                        add_usage(stats, day_no, payload["usage"]["total_tokens"] or 0)
+                        usage = payload["usage"]
+                        read = usage.get("cached_input_tokens") or 0
+                        write = usage.get("cache_write_input_tokens") or 0
+                        items.append((day_no, (usage.get("input_tokens") or 0) - read - write,
+                                      read, write, usage.get("output_tokens") or 0))
             except (OSError, ValueError, KeyError, TypeError):
                 continue
-    return stats
+    return items
 
 
-def claude_cli_usage(root: Path, mtime_from: float) -> list:
-    """Claude Code 命令行版的用量 [(天序号, token 总量)]
+def codex_daily(days: int, root: Path = CODEX, now=None, split=False) -> dict:
+    """Codex 近 N 天各日用量 {日期: [...]}，每项的含义见 summarize()"""
+    first_day, mtime_from = window_start(days, now)
+    return summarize(codex_items(root, first_day, mtime_from), first_day, split)
+
+
+def claude_cli_items(root: Path, first_day: int, mtime_from: float) -> list:
+    """Claude Code 命令行版的用量 [(天序号, 非缓存输入, 缓存读, 缓存写, 输出)]
 
     每次请求在会话文件里写一到多行 type=assistant 的记录（输出了几个内容块就写几行），
     所以按 message.id 全局去重，各行用量不一致时取总量最大的那行；不去重会虚高三倍多。
-    usage 是 Anthropic 的口径，input_tokens 不含缓存，总量要把缓存写和缓存读加上，
-    才与 model_usage 的 computed_total_tokens 同口径。用量为 0 的是出错请求，不算。
+    usage 是 Anthropic 的口径，input_tokens 不含缓存，四项直接相加就是总量，与
+    model_usage 的 computed_total_tokens 同口径。用量为 0 的是出错请求，不算。
     子代理（isSidechain）的请求也是真实用量，一并计入。
     """
-    best: dict = {}  # message.id -> (天序号, 总量)，同一次请求写了多行时取最大的
+    best: dict = {}  # message.id -> (天序号, 四类用量)，同一次请求写了多行时取总量最大的
     items = []
     for path in root.rglob("*.jsonl"):
         try:
@@ -204,29 +256,32 @@ def claude_cli_usage(root: Path, mtime_from: float) -> list:
                     except ValueError:  # 末行可能正在写入
                         continue
                     message = rec.get("message") or {}
-                    usage = message.get("usage")
-                    if rec.get("type") != "assistant" or not usage:
+                    raw = message.get("usage")
+                    if rec.get("type") != "assistant" or not raw:
                         continue
-                    total = sum(usage.get(k) or 0 for k in (
-                        "input_tokens", "cache_creation_input_tokens",
-                        "cache_read_input_tokens", "output_tokens"))
-                    if not total:
+                    usage = (raw.get("input_tokens") or 0,
+                             raw.get("cache_read_input_tokens") or 0,
+                             raw.get("cache_creation_input_tokens") or 0,
+                             raw.get("output_tokens") or 0)
+                    if not sum(usage):
                         continue
                     day_no = local_day(rec["timestamp"])
+                    if day_no < first_day:
+                        continue
                     rid = message.get("id")
-                    if rid and best.get(rid, (0, 0))[1] >= total:
+                    if rid and sum(best.get(rid, (0, 0, 0, 0, 0))[1:]) >= sum(usage):
                         continue  # 同一次请求的另一行
                     if rid:
-                        best[rid] = (day_no, total)
+                        best[rid] = (day_no, *usage)
                     else:
-                        items.append((day_no, total))
+                        items.append((day_no, *usage))
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
     return items + list(best.values())
 
 
-def claude_desktop_usage(ledgers, mtime_from: float) -> list:
-    """Claude 桌面版本地代理模式里 Code 会话的用量 [(天序号, token 总量)]
+def claude_desktop_items(ledgers, first_day: int, mtime_from: float) -> list:
+    """Claude 桌面版本地代理模式里 Code 会话的用量 [(天序号, 非缓存输入, 缓存读, 缓存写, 输出)]
 
     桌面版不往 ~/.claude/projects 写，而是每天写一份用量清单
     （usage-ledger/<日期>.ndjson），一行一步操作，这一步用到的调用按模型列在
@@ -251,19 +306,22 @@ def claude_desktop_usage(ledgers, mtime_from: float) -> list:
                         if rec.get("surface") != "code":
                             continue
                         day_no = day_number(rec["ts"] / 1000)
-                        for usage in (rec.get("models") or {}).values():
-                            total = sum(usage.get(k) or 0 for k in (
-                                "inputTokens", "cacheReadTokens",
-                                "cacheWriteTokens", "outputTokens"))
-                            if total:
-                                items.append((day_no, total))
+                        if day_no < first_day:
+                            continue
+                        for raw in (rec.get("models") or {}).values():
+                            usage = (raw.get("inputTokens") or 0,
+                                     raw.get("cacheReadTokens") or 0,
+                                     raw.get("cacheWriteTokens") or 0,
+                                     raw.get("outputTokens") or 0)
+                            if sum(usage):
+                                items.append((day_no, *usage))
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 continue
     return items
 
 
-def claude_daily(days: int, root: Path = CLAUDE, ledgers=None, now=None) -> dict:
-    """Claude Code 近 N 天各日用量 {日期: [请求次数, token 合计]}
+def claude_daily(days: int, root: Path = CLAUDE, ledgers=None, now=None, split=False) -> dict:
+    """Claude Code 近 N 天各日用量 {日期: [...]}，每项的含义见 summarize()
 
     命令行版和桌面版的 Code 模式各记各的，两处记录的是不同的调用，直接相加。
     口径都是输入（含缓存写、缓存读）+ 输出，与 model_usage 的
@@ -271,13 +329,9 @@ def claude_daily(days: int, root: Path = CLAUDE, ledgers=None, now=None) -> dict
     窗口与 collect() 里的 SQL 一致。具体怎么读见上面两个函数。
     """
     first_day, mtime_from = window_start(days, now)
-    stats: dict[str, list] = {}
-    sources = claude_cli_usage(root, mtime_from)
-    sources += claude_desktop_usage(ledgers or CLAUDE_LEDGERS, mtime_from)
-    for day_no, total in sources:
-        if day_no >= first_day:
-            add_usage(stats, day_no, total)
-    return stats
+    items = claude_cli_items(root, first_day, mtime_from)
+    items += claude_desktop_items(ledgers or CLAUDE_LEDGERS, first_day, mtime_from)
+    return summarize(items, first_day, split)
 
 
 def collect():
@@ -325,6 +379,37 @@ def get_data():
         _cache["data"] = collect()
         _cache["ts"] = time.time()
     return _cache["data"]
+
+
+def collect_usage(days, now=None) -> dict:
+    """近 N 天各工具各日的用量，不缓存
+
+    {"days": [日期, …], "tools": [工具, …],
+     "usage": {工具: {日期: [请求次数, 非缓存输入, 缓存读, 缓存写, 输出]}}}
+    日期升序、工具按固定顺序；某工具某天没有用量时不出现在 usage 里，调用方按 0 算。
+    token 是完整口径（输入含缓存读写 + 输出），三个工具相加与签名卡一致。
+    """
+    first_day, _ = window_start(days, now)
+    return {
+        "days": [time.strftime("%Y-%m-%d", time.gmtime(n * 86400))
+                 for n in range(first_day, first_day + days)],
+        "tools": ["ZCode", "Codex", "Claude Code"],
+        "usage": {
+            "ZCode": zcode_daily(days, now, split=True),
+            "Codex": codex_daily(days, now=now, split=True),
+            "Claude Code": claude_daily(days, now=now, split=True),
+        },
+    }
+
+
+def usage_daily(now=None) -> dict:
+    """近 USAGE_DAYS 天各工具各日的用量，缓存 CACHE_TTL 秒；给了 now 就不缓存，方便测试"""
+    if now is not None:
+        return collect_usage(USAGE_DAYS, now)
+    if time.time() - _usage_cache["ts"] > CACHE_TTL or _usage_cache["data"] is None:
+        _usage_cache["data"] = collect_usage(USAGE_DAYS)
+        _usage_cache["ts"] = time.time()
+    return _usage_cache["data"]
 
 
 def fmt(n):
@@ -383,6 +468,30 @@ td:first-child, th:first-child {{ text-align: left; }}
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
+        path = urlsplit(self.path).path
+        if path == "/":
+            self.serve_panel()
+        elif path in ("/data.json", "/chart") or path.startswith("/static/"):
+            self.serve_chart(path)
+        else:
+            self.send_error(404, "not found")
+
+    def send_bytes(self, body: bytes, content_type: str):
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_file(self, target: Path, content_type: str):
+        try:
+            body = target.read_bytes()
+        except OSError:
+            self.send_error(404, "not found")
+            return
+        self.send_bytes(body, content_type)
+
+    def serve_panel(self):
         try:
             d = get_data()
         except Exception as e:  # noqa: BLE001
@@ -408,11 +517,31 @@ class Handler(BaseHTTPRequestHandler):
             rows=rows,
             updated=d["updated"],
         ).encode("utf-8")
-        self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(html_text)))
-        self.end_headers()
-        self.wfile.write(html_text)
+        self.send_bytes(html_text, "text/html; charset=utf-8")
+
+    def serve_chart(self, path):
+        # 图表页只给本机看：面板对外没有鉴权，按天按工具的明细不跟着一起暴露
+        if self.client_address[0] != "127.0.0.1":
+            self.send_error(403, "the chart is only available on this Mac")
+            return
+        if path == "/data.json":
+            try:
+                payload = {**usage_daily(), "updated": time.strftime("%Y-%m-%d %H:%M:%S")}
+            except Exception as e:  # noqa: BLE001
+                self.send_error(503, f"data unavailable: {e}")
+                return
+            self.send_bytes(json.dumps(payload).encode("utf-8"),
+                            "application/json; charset=utf-8")
+        elif path == "/chart":
+            self.send_file(CHART, "text/html; charset=utf-8")
+        else:
+            target = STATIC / path[len("/static/"):]
+            if target.parent != STATIC:  # 不许借路径读到 static 之外
+                self.send_error(404, "not found")
+                return
+            types = {".js": "text/javascript; charset=utf-8",
+                     ".css": "text/css; charset=utf-8"}
+            self.send_file(target, types.get(target.suffix, "application/octet-stream"))
 
     def log_message(self, *args):  # 静默访问日志
         pass

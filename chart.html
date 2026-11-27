@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI 用量图表</title>
+<link rel="icon" href="data:,">
+<script src="/static/echarts.min.js"></script>
+<style>
+:root { color-scheme: light dark;
+        --bg: #f1f5f9; --card: #ffffff; --text: #0f172a; --muted: #64748b; --line: #e2e8f0; }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #0f172a; --card: #1e293b; --text: #e2e8f0; --muted: #94a3b8; --line: #334155; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text);
+       font: 13px/1.45 -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; }
+.wrap { max-width: 1100px; margin: 0 auto; padding: 14px 16px 16px; }
+header { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin-bottom: 12px; }
+h1 { font-size: 16px; font-weight: 650; margin: 0; }
+h2 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 0 0 6px; letter-spacing: .02em; }
+.tabs { display: flex; gap: 2px; background: var(--card); border-radius: 8px; padding: 2px; }
+.tabs button { border: 0; background: transparent; color: var(--muted); font: inherit;
+               padding: 4px 10px; border-radius: 6px; cursor: pointer; }
+.tabs button.on { background: var(--text); color: var(--bg); }
+.spacer { flex: 1; }
+.muted { color: var(--muted); }
+a { color: #38bdf8; }
+.kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 10px; }
+.card { background: var(--card); border-radius: 10px; padding: 10px 12px; }
+.kpi .v { font-size: 22px; font-weight: 700; line-height: 1.2; font-variant-numeric: tabular-nums; }
+.kpi .k { color: var(--muted); font-size: 12px; }
+.kpi .parts { color: var(--muted); font-size: 11px; margin-top: 2px; white-space: nowrap;
+              overflow: hidden; text-overflow: ellipsis; }
+.row { display: grid; grid-template-columns: 1fr 330px; gap: 10px; margin-bottom: 10px; }
+#chart, #mix { height: 262px; }
+table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+th, td { padding: 5px 6px; text-align: right; border-bottom: 1px solid var(--line); white-space: nowrap; }
+th { color: var(--muted); font-weight: 500; }
+th:first-child, td:first-child { text-align: left; }
+td.name i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin-right: 6px; }
+tr.total td { font-weight: 700; border-top: 2px solid var(--line); border-bottom: 0; }
+.foot { display: flex; gap: 12px; flex-wrap: wrap; color: var(--muted); font-size: 11px; margin-top: 8px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>AI 用量 · 完整 token（含缓存）</h1>
+    <div class="tabs" id="range">
+      <button data-days="7" class="on">近 7 天</button>
+      <button data-days="30">近 30 天</button>
+    </div>
+    <div class="tabs" id="mode">
+      <button data-mode="tool" class="on">按工具</button>
+      <button data-mode="cat">按类别</button>
+    </div>
+    <span class="spacer"></span>
+    <span class="muted" id="updated"></span>
+    <a href="/">完整面板</a>
+  </header>
+
+  <div class="kpis" id="kpis"></div>
+
+  <div class="row">
+    <div class="card"><h2 id="chart-title">每天的 token 用量</h2><div id="chart"></div></div>
+    <div class="card"><h2>token 构成</h2><div id="mix"></div></div>
+  </div>
+
+  <div class="card">
+    <h2 id="table-title">明细</h2>
+    <table id="table"></table>
+  </div>
+
+  <div class="foot">
+    <span>口径：输入（含缓存读写）+ 输出，与签名卡、菜单栏数字一致</span>
+    <span>按北京时间归天</span>
+    <span>只统计这台 Mac</span>
+    <span>每 60 秒自动刷新</span>
+  </div>
+</div>
+
+<script>
+// 数据来自 /data.json：{days: [日期…], tools: [工具…], updated,
+//                  usage: {工具: {日期: [调用数, 非缓存输入, 缓存读, 缓存写, 输出]}}}
+const TOOLS = [
+  { name: "ZCode", color: "#38bdf8" },
+  { name: "Codex", color: "#a78bfa" },
+  { name: "Claude Code", color: "#f59e0b" },
+];
+const CATS = [
+  { key: 1, name: "非缓存输入", color: "#34d399" },
+  { key: 2, name: "缓存读", color: "#3b82f6" },
+  { key: 3, name: "缓存写", color: "#facc15" },
+  { key: 4, name: "输出", color: "#f472b6" },
+];
+const EMPTY = [0, 0, 0, 0, 0];
+const state = { data: null, days: 7, mode: "tool" };
+const chart = echarts.init(document.getElementById("chart"));
+const mix = echarts.init(document.getElementById("mix"));
+
+function css(name) {
+  return getComputedStyle(document.documentElement).getPropertyValue(name).trim();
+}
+function fmt(n) {
+  if (n >= 1e9) return (n / 1e9).toFixed(2) + "B";
+  if (n >= 1e6) return (n / 1e6).toFixed(1) + "M";
+  if (n >= 1e3) return (n / 1e3).toFixed(1) + "K";
+  return String(n || 0);
+}
+function int(n) { return (n || 0).toLocaleString("en-US"); }
+function pct(part, whole) { return whole ? (100 * part / whole).toFixed(1) + "%" : "0%"; }
+function row(tool, date) {
+  return ((state.data.usage || {})[tool] || {})[date] || EMPTY;
+}
+function total(r) { return r[1] + r[2] + r[3] + r[4]; }
+function add(a, b) { return a.map((v, i) => v + b[i]); }
+function sumOver(dates, tool) { return dates.reduce((s, d) => add(s, tool ? row(tool, d) : allTools(d)), EMPTY); }
+function allTools(date) { return TOOLS.reduce((s, t) => add(s, row(t.name, date)), EMPTY); }
+function windowDates() { return state.data.days.slice(-state.days); }
+function today() { return state.data.days[state.data.days.length - 1]; }
+
+function tooltip() {
+  return { trigger: "axis", axisPointer: { type: "shadow" }, confine: true,
+           backgroundColor: css("--card"), borderColor: css("--line"),
+           textStyle: { color: css("--text"), fontSize: 12 },
+           extraCssText: "box-shadow:0 6px 20px rgba(0,0,0,.25);border-radius:8px;" };
+}
+function legend() {
+  return { top: 0, left: 0, icon: "roundRect", itemWidth: 10, itemHeight: 10,
+           itemGap: 12, textStyle: { color: css("--muted"), fontSize: 11 } };
+}
+
+function mainOption() {
+  const dates = windowDates();
+  const last = today();
+  const labels = dates.map(d => d === last ? "今天" : d.slice(5));
+  const series = state.mode === "tool"
+    ? TOOLS.map(t => ({ name: t.name, type: "bar", stack: "total", barMaxWidth: 44,
+                       itemStyle: { color: t.color },
+                       data: dates.map(d => total(row(t.name, d))) }))
+    : CATS.map(c => ({ name: c.name, type: "bar", stack: "total", barMaxWidth: 44,
+                      itemStyle: { color: c.color },
+                      data: dates.map(d => allTools(d)[c.key]) }));
+  return {
+    animationDuration: 250,
+    grid: { left: 8, right: 8, top: 30, bottom: 4, containLabel: true },
+    legend: legend(),
+    tooltip: Object.assign(tooltip(), {
+      formatter: params => {
+        const d = dates[params[0].dataIndex];
+        const title = (d === last ? "今天 " : "") + d + " · 合计 " + fmt(total(allTools(d)));
+        return `<div style="font-weight:650;margin-bottom:4px">${title}</div>` +
+          params.map(p => `${p.marker} ${p.seriesName}  <b>${fmt(p.value)}</b>`).join("<br>");
+      },
+    }),
+    xAxis: { type: "category", data: labels, axisTick: { show: false },
+             axisLine: { lineStyle: { color: css("--line") } },
+             axisLabel: { color: css("--muted"), fontSize: 11 } },
+    yAxis: { type: "value", axisLabel: { color: css("--muted"), fontSize: 11, formatter: fmt },
+             splitLine: { lineStyle: { color: css("--line"), type: [3, 4] } } },
+    series,
+  };
+}
+
+function mixOption() {
+  const sums = TOOLS.map(t => sumOver(windowDates(), t.name));
+  sums.push(sums.reduce(add, EMPTY));
+  const names = TOOLS.map(t => t.name).concat("合计");
+  return {
+    animationDuration: 250,
+    grid: { left: 8, right: 8, top: 30, bottom: 4, containLabel: true },
+    legend: legend(),
+    tooltip: Object.assign(tooltip(), {
+      formatter: params => {
+        const r = sums[params[0].dataIndex];
+        const title = names[params[0].dataIndex] + " · 合计 " + fmt(total(r));
+        return `<div style="font-weight:650;margin-bottom:4px">${title}</div>` +
+          CATS.map(c => `${pct(r[c.key], total(r))} ${c.name}  <b>${fmt(r[c.key])}</b>`).join("<br>");
+      },
+    }),
+    xAxis: { type: "value", show: false, max: 100 },
+    yAxis: { type: "category", data: names, inverse: true,
+             axisLine: { show: false }, axisTick: { show: false },
+             axisLabel: { color: css("--text"), fontSize: 12 } },
+    series: CATS.map((c, i) => ({
+      name: c.name, type: "bar", stack: "mix", barMaxWidth: 26,
+      itemStyle: { color: c.color, borderRadius: i === 0 ? [4, 0, 0, 4] : (i === CATS.length - 1 ? [0, 4, 4, 0] : 0) },
+      label: { show: true, color: "#08131f", fontSize: 10,
+               formatter: p => p.value >= 9 ? Math.round(p.value) + "%" : "" },
+      data: sums.map(r => 100 * r[c.key] / (total(r) || 1)),
+    })),
+  };
+}
+
+function kpis() {
+  const t = today(), y = state.data.days[state.data.days.length - 2];
+  const cells = [["今日", [t]], ["昨日", [y]], [`近 ${state.days} 天`, windowDates()]];
+  document.getElementById("kpis").innerHTML = cells.map(([label, dates]) => {
+    const all = dates.reduce((s, d) => add(s, allTools(d)), EMPTY);
+    const parts = TOOLS.map(t => `${t.name} ${fmt(total(sumOver(dates, t.name)))}`).join(" · ");
+    return `<div class="card kpi"><div class="v">${fmt(total(all))}</div>` +
+           `<div class="k">${label} · ${int(all[0])} 次调用</div><div class="parts">${parts}</div></div>`;
+  }).join("");
+}
+
+function table() {
+  const dates = windowDates();
+  const sums = TOOLS.map(t => sumOver(dates, t.name));
+  sums.push(sums.reduce(add, EMPTY));
+  const names = TOOLS.map(t => t.name).concat("合计");
+  const grand = total(sums[sums.length - 1]);
+  const head = "<tr><th>工具</th><th>调用数</th>" + CATS.map(c => `<th>${c.name}</th>`).join("") +
+               "<th>合计</th><th>占比</th></tr>";
+  const body = sums.map((r, i) => {
+    const lastRow = i === sums.length - 1;
+    const name = lastRow ? "<b>合计</b>" : `<td class="name"><i style="background:${TOOLS[i].color}"></i>${names[i]}</td>`;
+    return `<tr class="${lastRow ? "total" : ""}">${lastRow ? "<td class=\"name\">合计</td>" : name}<td>${int(r[0])}</td>` +
+           CATS.map(c => `<td>${fmt(r[c.key])}</td>`).join("") +
+           `<td><b>${fmt(total(r))}</b></td><td>${lastRow ? "" : pct(total(r), grand)}</td></tr>`;
+  }).join("");
+  document.getElementById("table").innerHTML = head + body;
+  document.getElementById("table-title").textContent = `明细 · 近 ${state.days} 天`;
+  document.getElementById("chart-title").textContent =
+    (state.mode === "tool" ? "每天的 token 用量 · 按工具" : "每天的 token 用量 · 按类别") + ` · 近 ${state.days} 天`;
+}
+
+function render() {
+  if (!state.data) return;
+  kpis();
+  chart.setOption(mainOption(), true);
+  mix.setOption(mixOption(), true);
+  table();
+}
+
+async function load() {
+  const el = document.getElementById("updated");
+  try {
+    const resp = await fetch("/data.json", { cache: "no-store" });
+    if (!resp.ok) throw new Error("HTTP " + resp.status);
+    state.data = await resp.json();
+    el.textContent = "更新于 " + state.data.updated.slice(11, 16);
+    render();
+  } catch (e) {
+    el.textContent = "读取失败（" + e.message + "），稍后自动重试";
+  }
+}
+
+for (const [id, key] of [["range", "days"], ["mode", "mode"]]) {
+  document.getElementById(id).addEventListener("click", e => {
+    const btn = e.target.closest("button");
+    if (!btn) return;
+    for (const b of e.currentTarget.children) b.classList.toggle("on", b === btn);
+    state[key] = key === "days" ? Number(btn.dataset.days) : btn.dataset.mode;
+    render();
+  });
+}
+window.addEventListener("resize", () => { chart.resize(); mix.resize(); });
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", render);
+load();
+setInterval(load, 60000);
+</script>
+</body>
+</html>

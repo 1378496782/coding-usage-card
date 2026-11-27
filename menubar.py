@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """菜单栏图标的数据脚本
 
-配合 SwiftBar 使用：菜单栏常驻今日 tokens，点开是明细。
+配合 SwiftBar 使用：菜单栏常驻今日 tokens，点开是明细，最上面一行能弹出图表页。
 数字与网页面板、签名卡同源，直接复用 server.py 的采集逻辑。
 
 安装:
@@ -15,7 +15,6 @@
 直接运行本脚本 = 预览菜单内容，stdout 就是给 SwiftBar 的格式。
 """
 import sys
-import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -39,13 +38,6 @@ SQL_SESSIONS = (
 )
 
 
-def last_days(n):
-    """最近 n 天的日期，新的在前（北京时间）"""
-    today_no = int((time.time() + server.TZ) // 86400)
-    return [time.strftime("%Y-%m-%d", time.gmtime((today_no - i) * 86400))
-            for i in range(n)]
-
-
 def row(cells, widths):
     """拼一行明细：第一列靠左，其余右对齐，等宽字体下列才对得齐"""
     first, *rest = cells
@@ -61,19 +53,21 @@ def clean_title(text, limit=30):
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+def per_day(usage):
+    """{来源: {日期: (次数, M)}}，由 server.usage_daily() 的结果换算"""
+    return {s: {k: (v[0], sum(v[1:]) / 1e6) for k, v in rows.items()}
+            for s, rows in usage["usage"].items()}
+
+
 def build():
     d = server.get_data()
     fmt = server.fmt_tokens
-    # {来源: {日期: (次数, M)}}，只有近 DAYS 天
-    per_source = {
-        "ZCode": {x["date"]: (x["reqs"], x["total_m"]) for x in d["days"]},
-        "Codex": {k: (v[0], v[1] / 1e6) for k, v in server.codex_daily(DAYS).items()},
-        "Claude": {k: (v[0], v[1] / 1e6) for k, v in server.claude_daily(DAYS).items()},
-    }
-    names = list(per_source)
-    # [(日期, {来源: (次数, M)})]，新的在前
+    usage = server.usage_daily()  # 和图表页是同一份数据，两边的数不会对不上
+    names = usage["tools"]
+    per_source = per_day(usage)
+    # [(日期, {来源: (次数, M)})]，新的在前，只取近 DAYS 天
     days = [(date, {s: per_source[s].get(date, (0, 0.0)) for s in names})
-            for date in last_days(DAYS)]
+            for date in reversed(usage["days"][-DAYS:])]
 
     def total(per):  # 各来源的 M 相加
         return sum(per[s][1] for s in names)
@@ -85,7 +79,11 @@ def build():
         return " · ".join(f"{s} {fmt(per[s][1])}" for s in names)
 
     today, yesterday = days[0][1], days[1][1]
+    # 带 href 和 webview=true 的行，点了由 SwiftBar 在图标下方弹出网页浮层
     lines = [f":bolt.fill: {fmt(total(today))}", "---",
+             f":chart.bar.fill: 用量图表 | href=http://127.0.0.1:{server.PORT}/chart "
+             f"webview=true webvieww=1040 webviewh=700",
+             "---",
              f"{' + '.join(names)} 用量 · 更新于 {d['updated'][11:16]} | {DIM}"]
     for label, per in (("今日", today), ("昨日", yesterday)):
         lines.append(f"{row([label, fmt(total(per)), parts(per)], [len(label), 7, 44])} | {MONO}")
