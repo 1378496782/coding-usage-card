@@ -26,7 +26,7 @@ from lark_oapi.event.callback.model.p2_url_preview_get import (  # noqa: E402
     URLPreviewGetInline,
 )
 
-from server import fmt_tokens, get_data  # noqa: E402  复用数据采集（SQLite + Codex 会话 + git，60s 缓存）
+from server import fmt_tokens, get_data  # noqa: E402  复用数据采集（SQLite + Codex、Claude Code 会话 + git，60s 缓存）
 
 
 def on_url_preview(data: P2URLPreviewGet) -> P2URLPreviewGetResponse:

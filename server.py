@@ -4,6 +4,8 @@
 数据源:
   - ~/.zcode/cli/db/db.sqlite 的 model_usage 表（调用次数 / token 总量）
   - ~/.codex 下的 Codex 会话记录（近 7 天合计里的 Codex 用量）
+  - ~/.claude/projects 下的 Claude Code 命令行会话记录，和 Claude 桌面版的
+    用量清单（近 7 天合计里的 Claude Code 用量）
   - 本机 git 仓库的提交统计（代码增删行数），找哪些仓库见 find_repos()
 
 用法: 飞书个性签名里放本服务 URL，链接预览卡片显示实时数字。
@@ -19,6 +21,12 @@ from pathlib import Path
 
 DB = Path.home() / ".zcode/cli/db/db.sqlite"
 CODEX = Path.home() / ".codex"
+CLAUDE = Path.home() / ".claude" / "projects"
+# Claude 桌面版本地代理模式的用量清单，新旧两个版本的目录名不同
+CLAUDE_LEDGERS = [
+    Path.home() / "Library/Application Support/Claude/local-agent-mode-sessions",
+    Path.home() / "Library/Application Support/Claude-3p/local-agent-mode-sessions",
+]
 PROJECTS = Path.home() / "Projects"
 # ~/Projects 之外，AI 工具放工作树和草稿的地方，提交可能落在别的仓库里
 WORK_ROOTS = [
@@ -104,17 +112,43 @@ def git_daily(days: int) -> dict:
     return stats
 
 
+def window_start(days: int, now=None) -> tuple:
+    """近 N 天的窗口，按 UTC+8 的自然日：返回 (窗口第一天的天序号, 窗口开始的时间戳)
+
+    时间戳留了 2 分钟余量，调用方用它跳过窗口开始之前就没再写过的文件。
+    与 collect() 里的 SQL 是同一个窗口。
+    """
+    now = time.time() if now is None else now
+    first_day = int((now + TZ) // 86400) - days + 1
+    return first_day, first_day * 86400 - TZ - 120
+
+
+def day_number(ts: float) -> int:
+    """UTC 时间戳（秒）归到 UTC+8 的天序号"""
+    return int((ts + TZ) // 86400)
+
+
+def local_day(iso_utc: str) -> int:
+    """会话文件里的 UTC 时间戳（2026-11-26T08:35:01.426Z）归到 UTC+8 的天序号"""
+    return day_number(calendar.timegm(time.strptime(iso_utc[:19], "%Y-%m-%dT%H:%M:%S")))
+
+
+def add_usage(stats: dict, day_no: int, tokens: int):
+    """往 {日期: [请求次数, token 合计]} 里记一次请求"""
+    day = time.strftime("%Y-%m-%d", time.gmtime(day_no * 86400))
+    stats.setdefault(day, [0, 0])
+    stats[day][0] += 1
+    stats[day][1] += tokens
+
+
 def codex_daily(days: int, root: Path = CODEX, now=None) -> dict:
     """Codex 近 N 天各日用量 {日期: [请求次数, token 合计]}
 
     每次模型请求在会话文件里记一行 token_usage_record，usage.total_tokens 是
     输入（含缓存）+ 输出，与 model_usage 的 computed_total_tokens 同口径。
     同文件里的 token_count 事件会把同一次请求重复上报，不能用。
-    文件内时间戳是 UTC，这里按 UTC+8 归天，窗口与 collect() 里的 SQL 一致。
     """
-    now = time.time() if now is None else now
-    first_day = int((now + TZ) // 86400) - days + 1  # 窗口第一天（UTC+8）
-    mtime_from = first_day * 86400 - TZ - 120  # 只读窗口开始之后有写入的文件
+    first_day, mtime_from = window_start(days, now)
     stats: dict[str, list] = {}
     seen: set = set()  # response_id，同一次请求记了两行也只算一次
     for sub in ("sessions", "archived_sessions"):
@@ -134,19 +168,115 @@ def codex_daily(days: int, root: Path = CODEX, now=None) -> dict:
                             continue
                         payload = rec["payload"]
                         rid = payload.get("response_id")
-                        ts = calendar.timegm(
-                            time.strptime(rec["timestamp"][:19], "%Y-%m-%dT%H:%M:%S"))
-                        day_no = int((ts + TZ) // 86400)
+                        day_no = local_day(rec["timestamp"])
                         if day_no < first_day or (rid and rid in seen):
                             continue
                         if rid:
                             seen.add(rid)
-                        day = time.strftime("%Y-%m-%d", time.gmtime(day_no * 86400))
-                        stats.setdefault(day, [0, 0])
-                        stats[day][0] += 1
-                        stats[day][1] += payload["usage"]["total_tokens"] or 0
+                        add_usage(stats, day_no, payload["usage"]["total_tokens"] or 0)
             except (OSError, ValueError, KeyError, TypeError):
                 continue
+    return stats
+
+
+def claude_cli_usage(root: Path, mtime_from: float) -> list:
+    """Claude Code 命令行版的用量 [(天序号, token 总量)]
+
+    每次请求在会话文件里写一到多行 type=assistant 的记录（输出了几个内容块就写几行），
+    所以按 message.id 全局去重，各行用量不一致时取总量最大的那行；不去重会虚高三倍多。
+    usage 是 Anthropic 的口径，input_tokens 不含缓存，总量要把缓存写和缓存读加上，
+    才与 model_usage 的 computed_total_tokens 同口径。用量为 0 的是出错请求，不算。
+    子代理（isSidechain）的请求也是真实用量，一并计入。
+    """
+    best: dict = {}  # message.id -> (天序号, 总量)，同一次请求写了多行时取最大的
+    items = []
+    for path in root.rglob("*.jsonl"):
+        try:
+            if path.stat().st_mtime < mtime_from:
+                continue
+            with path.open("rb") as fh:
+                for line in fh:
+                    if (b'"type":"assistant"' not in line
+                            and b'"type": "assistant"' not in line):
+                        continue
+                    try:
+                        rec = json.loads(line)
+                    except ValueError:  # 末行可能正在写入
+                        continue
+                    message = rec.get("message") or {}
+                    usage = message.get("usage")
+                    if rec.get("type") != "assistant" or not usage:
+                        continue
+                    total = sum(usage.get(k) or 0 for k in (
+                        "input_tokens", "cache_creation_input_tokens",
+                        "cache_read_input_tokens", "output_tokens"))
+                    if not total:
+                        continue
+                    day_no = local_day(rec["timestamp"])
+                    rid = message.get("id")
+                    if rid and best.get(rid, (0, 0))[1] >= total:
+                        continue  # 同一次请求的另一行
+                    if rid:
+                        best[rid] = (day_no, total)
+                    else:
+                        items.append((day_no, total))
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    return items + list(best.values())
+
+
+def claude_desktop_usage(ledgers, mtime_from: float) -> list:
+    """Claude 桌面版本地代理模式里 Code 会话的用量 [(天序号, token 总量)]
+
+    桌面版不往 ~/.claude/projects 写，而是每天写一份用量清单
+    （usage-ledger/<日期>.ndjson），一行一步操作，这一步用到的调用按模型列在
+    models 里，这里把每个模型条目算作一次调用。清单里还混着 Cowork 会话
+    （surface=cowork），那不算 Claude Code。缓存写的 5 分钟、1 小时明细是
+    cacheWriteTokens 的细分，不能再加一遍。
+    """
+    items = []
+    for ledger in ledgers:
+        if not ledger.is_dir():
+            continue
+        for path in ledger.rglob("*.ndjson"):
+            try:
+                if path.stat().st_mtime < mtime_from:
+                    continue
+                with path.open("rb") as fh:
+                    for line in fh:
+                        try:
+                            rec = json.loads(line)
+                        except ValueError:  # 末行可能正在写入
+                            continue
+                        if rec.get("surface") != "code":
+                            continue
+                        day_no = day_number(rec["ts"] / 1000)
+                        for usage in (rec.get("models") or {}).values():
+                            total = sum(usage.get(k) or 0 for k in (
+                                "inputTokens", "cacheReadTokens",
+                                "cacheWriteTokens", "outputTokens"))
+                            if total:
+                                items.append((day_no, total))
+            except (OSError, ValueError, KeyError, TypeError, AttributeError):
+                continue
+    return items
+
+
+def claude_daily(days: int, root: Path = CLAUDE, ledgers=None, now=None) -> dict:
+    """Claude Code 近 N 天各日用量 {日期: [请求次数, token 合计]}
+
+    命令行版和桌面版的 Code 模式各记各的，两处记录的是不同的调用，直接相加。
+    口径都是输入（含缓存写、缓存读）+ 输出，与 model_usage 的
+    computed_total_tokens 同口径。时间戳是 UTC，这里按 UTC+8 归天，
+    窗口与 collect() 里的 SQL 一致。具体怎么读见上面两个函数。
+    """
+    first_day, mtime_from = window_start(days, now)
+    stats: dict[str, list] = {}
+    sources = claude_cli_usage(root, mtime_from)
+    sources += claude_desktop_usage(ledgers or CLAUDE_LEDGERS, mtime_from)
+    for day_no, total in sources:
+        if day_no >= first_day:
+            add_usage(stats, day_no, total)
     return stats
 
 
@@ -175,10 +305,11 @@ def collect():
         "add": sum(x["add"] for x in days),
         "del": sum(x["del"] for x in days),
     }
-    # 近 7 天合计把 Codex 算进来；今日和每日明细只有 ZCode
-    for reqs, total in codex_daily(7).values():
-        week["reqs"] += reqs
-        week["total_m"] += total / 1e6
+    # 近 7 天合计把 Codex 和 Claude Code 算进来；今日和每日明细只有 ZCode
+    for part in (codex_daily(7), claude_daily(7)):
+        for reqs, total in part.values():
+            week["reqs"] += reqs
+            week["total_m"] += total / 1e6
     week["total_m"] = round(week["total_m"], 1)
     return {
         "today_reqs": today[0],
@@ -234,7 +365,7 @@ td:first-child, th:first-child {{ text-align: left; }}
 <body>
 <div class="wrap">
   <h1>GLM Coding 实时用量</h1>
-  <div class="sub">数据源：本机 ZCode model_usage + Codex 会话记录 + git 提交 · 刷新于 {updated}</div>
+  <div class="sub">数据源：本机 ZCode model_usage + Codex、Claude Code 会话记录 + git 提交 · 刷新于 {updated}</div>
   <div class="cards">
     <div class="card"><div class="v">{today_reqs}</div><div class="k">今日调用次数</div></div>
     <div class="card"><div class="v">{today_tokens}</div><div class="k">今日 tokens 总量</div></div>
@@ -244,7 +375,7 @@ td:first-child, th:first-child {{ text-align: left; }}
     <tr><th>日期</th><th>调用次数</th><th>tokens</th><th>提交</th><th>+新增</th><th>-删除</th></tr>
     {rows}
   </table>
-  <div class="foot">近 7 天合计（含 Codex）：{week_reqs} 次 · {week_tokens} tokens · {week_commits} 次提交</div>
+  <div class="foot">近 7 天合计（含 Codex、Claude Code）：{week_reqs} 次 · {week_tokens} tokens · {week_commits} 次提交</div>
 </div>
 </body>
 </html>"""

@@ -1,6 +1,6 @@
 # coding-usage-card
 
-飞书签名卡上的 AI 用量。它把本机 ZCode 和 Codex 的 token 用量、近 7 天的 git 代码增删行汇总起来，显示在飞书个人签名的下方，同时提供一个网页面板。
+飞书签名卡上的 AI 用量。它把本机 ZCode、Codex 和 Claude Code 的 token 用量、近 7 天的 git 代码增删行汇总起来，显示在飞书个人签名的下方，同时提供一个网页面板。
 
 同事打开我的飞书资料卡时，签名下面会多出这样一行：
 
@@ -10,10 +10,11 @@ Last 7 days: 1.92B tokens · code +24,473/-6,506 lines
 
 这是 2026-11-26 的示例值，每次有人看到卡片时现算。
 
-两个入口：
+三个入口：
 
 - **签名卡**：全英文的一行标题，内容是近 7 天的 tokens 合计数和代码增删行数。
 - **网页面板**：浏览器打开 `http://<本机内网 IP>:8787`，有三张卡片、一张每日明细表和近 7 天合计。
+- **菜单栏图标**（可选）：macOS 菜单栏常驻今日 tokens，点开是明细，见「菜单栏图标」一节。
 
 文中的图是 Mermaid，GitHub、GitLab、Obsidian 能直接显示，VS Code 需要装 Mermaid 预览插件。
 
@@ -34,6 +35,7 @@ flowchart TB
     subgraph Data["本机数据，全部只读"]
         ZCode[("💾 ZCode 用量库<br/>~/.zcode/cli/db/db.sqlite")]
         Codex["📁 Codex 会话文件<br/>~/.codex 下的 *.jsonl"]
+        Claude["📁 Claude Code 记录<br/>~/.claude 下的 *.jsonl<br/>桌面版的 *.ndjson 清单"]
         Git["🌳 git 仓库<br/>~/Projects、工作树、<br/>草稿区"]
     end
 
@@ -44,6 +46,7 @@ flowchart TB
     Panel -->|"调用"| Collect
     Collect -->|"调用次数、tokens"| ZCode
     Collect -->|"每次请求的 tokens"| Codex
+    Collect -->|"每次请求、每次调用的 tokens"| Claude
     Collect -->|"提交数、增删行"| Git
 
     classDef feishu fill:#FFD8A8,stroke:#333,stroke-width:2px,color:#000
@@ -52,14 +55,14 @@ flowchart TB
     classDef viewer fill:#87CEEB,stroke:#333,stroke-width:2px,color:darkblue
     class Colleague,Feishu feishu
     class Preview,Panel,Collect service
-    class ZCode,Codex,Git store
+    class ZCode,Codex,Claude,Git store
     class Browser viewer
 ```
 
 这张图里有三个设计上的取舍：
 
 1. **签名里的链接只是个触发器。** 飞书不去抓这个网址，卡上的字是本机服务通过长连接主动回给飞书的。所以本机不需要公网地址，也不用把任何端口开到外网。
-2. **数据只在本机读。** 三个数据源都是以只读方式打开的，离开本机的只有回给飞书的那一行标题。
+2. **数据只在本机读。** 所有数据源都是以只读方式打开的，离开本机的只有回给飞书的那一行标题。
 3. **两个进程，一份代码。** `feishu_link_preview.py` 直接 `import server`，复用它的 `get_data()`。但两个进程各持有一份 60 秒缓存，改了代码两个都要重启。
 
 ## 签名卡那一行是怎么出来的
@@ -100,7 +103,7 @@ sequenceDiagram
 几个细节：
 
 - **出错时**：`get_data()` 抛异常，标题换成 `Usage service unavailable (异常类型)`，回调照常返回，飞书那边不会等到超时。
-- **时间要求**：代码注释里按“飞书要求 3 秒内返回”设计。缓存没过期时回调只读内存；过期后的第一次回调要现场采集，2026-11-26 实测 `collect()` 约 1 秒，其中读 Codex 文件 0.13 秒。仓库很多或 git 卡顿时有超过的可能。
+- **时间要求**：代码注释里按“飞书要求 3 秒内返回”设计。缓存没过期时回调只读内存；过期后的第一次回调要现场采集，2026-11-27 实测 `collect()` 约 1 秒，其中读 Codex 文件 0.14 秒、读 Claude Code 记录 0.08 秒。仓库很多或 git 卡顿时有超过的可能。
 - **回调不看网址**：代码不检查事件里的 URL，任何链接都会得到同样的标题。签名里写哪个域名，取决于飞书开放平台上给应用配的链接预览规则，那部分配置不在本仓库里。目前日志里出现的地址是 `glm-usage.aminer.cn`，它本身不承载本项目的页面，直接访问会被 301 到 AMiner 首页（2026-11-26 实测）。
 
 ## 数据从哪来，怎么算
@@ -110,14 +113,16 @@ flowchart TD
     Start(["collect() 开始"]) --> QZ["💾 查 ZCode 用量库"]
     Start --> QG["🌳 跑 git log"]
     Start --> QC["📁 扫 Codex 会话文件"]
+    Start --> QA["📁 读 Claude Code 记录"]
 
     QZ -->|"今天"| Today["今日调用次数、今日 tokens<br/>只有 ZCode"]
     QZ -->|"今天和前 6 天，按天"| Days["每日明细 days<br/>tokens 和调用次数：<br/>只有 ZCode"]
     QG -->|"近 7×24 小时，按天"| GitStat["每天的提交数<br/>新增行、删除行"]
     GitStat -->|"并入对应日期"| Days
-    GitStat -->|"求和"| Week["近 7 天合计 week<br/>ZCode + Codex"]
+    GitStat -->|"求和"| Week["近 7 天合计 week<br/>ZCode + Codex<br/>+ Claude Code"]
     Days -->|"求和"| Week
     QC -->|"今天和前 6 天<br/>只有合计，不分天"| Week
+    QA -->|"今天和前 6 天<br/>只有合计，不分天"| Week
 
     Today --> Out(["写进缓存，保留 60 秒"])
     Days --> Out
@@ -126,24 +131,24 @@ flowchart TD
     classDef source fill:#E6E6FA,stroke:#333,stroke-width:2px,color:darkblue
     classDef result fill:#90EE90,stroke:#333,stroke-width:2px,color:darkgreen
     classDef terminal fill:#87CEEB,stroke:#333,stroke-width:2px,color:darkblue
-    class QZ,QG,QC source
+    class QZ,QG,QC,QA source
     class Today,Days,GitStat,Week result
     class Start,Out terminal
 ```
 
-`collect()` 从三个地方取数，产出三块结果。每块结果含什么，是这张图最需要记住的地方：
+`collect()` 从四个地方取数，产出三块结果。每块结果含什么，是这张图最需要记住的地方：
 
 | 结果 | 含什么 | 时间窗口 |
 |---|---|---|
 | 今日调用次数、今日 tokens | 只有 ZCode | 北京时间的今天 |
 | 每日明细 `days` | ZCode 的调用次数和 tokens，git 的提交数和增删行 | 今天和前 6 天，按北京时间的自然日 |
-| 近 7 天合计 `week` | 每日明细求和，再加上 Codex 的请求次数和 tokens | tokens 同上；git 部分是近 7×24 小时的滚动窗口 |
+| 近 7 天合计 `week` | 每日明细求和，再加上 Codex 和 Claude Code 的请求次数和 tokens | tokens 同上；git 部分是近 7×24 小时的滚动窗口 |
 
-所以近 7 天合计会比每日明细各行的和大，多出来的就是 Codex。Codex 只进合计，不分天。
+所以近 7 天合计会比每日明细各行的和大，多出来的就是 Codex 和 Claude Code。它们只进合计，不分天。
 
 各项口径：
 
-- **tokens**：两边算法一致，都是输入（含缓存命中的部分）加输出。ZCode 取用量库的 `computed_total_tokens` 列，2026-11-26 核对全表 14637 行都等于 `input_tokens + output_tokens`；Codex 取会话文件里的 `usage.total_tokens`。按当天的近 7 天数据，两边缓存命中的输入都占九成以上，数字的大头是重复读到的上下文，不是新生成的内容。
+- **tokens**：三个工具算法一致，都是输入（含缓存命中的部分）加输出。ZCode 取用量库的 `computed_total_tokens` 列，2026-11-26 核对全表 14637 行都等于 `input_tokens + output_tokens`；Codex 取会话文件里的 `usage.total_tokens`；Claude Code 要把非缓存输入、缓存写、缓存读、输出四项相加，见「Claude Code 用量怎么读」。按近 7 天的数据，三者缓存命中的输入都占九成以上，数字的大头是重复读到的上下文，不是新生成的内容。
 - **“近 7 天”**：tokens 按“今天和前 6 个自然日”，北京时间零点换天。git 不同，用的是 `--since "7 days ago"`，即现在往前 168 小时，日期按系统时区标。两者只是大致重合。
 - **git 的范围**：找仓库看四处，每处最多看 4 层。四处是 `~/Projects`、Codex 的工作树 `~/.codex/worktrees`、ZCode 的工作树 `~/.zcode/worktrees`、ZCode 的草稿区 `~/.zcode/workspace`。4 层限制的是仓库根目录的位置，仓库找到之后，里面多深的文件提交了都算。工作树的 `.git` 是个文件，提交记录在主仓库里，所以顺着它找到主仓库再统计，主仓库在 `~/Projects` 之外也不会漏。同一仓库有多个工作树只算一次。统计所有分支，不分作者，二进制文件不计行数。
 - **ZCode 用量库**：`~/.zcode/cli/db/db.sqlite` 的 `model_usage` 表，一条记录对应一次模型请求。以只读方式打开；`started_at` 是毫秒时间戳，加 8 小时后取日期。
@@ -204,11 +209,52 @@ Codex 把每个会话写成一个 JSONL 文件，一行一个事件：
 - **不用 `token_count` 事件。** 同一个文件里还有 `token_count` 事件，带着“本次用量”，看起来更省事。但同一次请求的“本次用量”会被重复上报，全部相加会虚高，2026-11-26 实测是 176.6M，而逐条相加是 173.3M。所以只认 `token_usage_record`。
 - **读不出就跳过。** 单行解析失败只跳过那一行，文件末尾可能正在写入。读文件或取字段出错，就放弃这个文件剩下的部分。函数本身不抛异常，不会拖垮另外两路数据。
 
+## Claude Code 用量怎么读
+
+Claude Code 的用量记在两个地方，读法不同，由 `claude_daily()` 合并。两处记的是不同的调用：2026-11-27 核对，当天两处的时间戳没有一条重合，所以直接相加。
+
+**命令行版**：`~/.claude/projects/<项目>/<会话>.jsonl`，由 `claude_cli_usage()` 读。
+
+1. **先筛文件。** 和 Codex 一样，修改时间早于窗口开始（留 2 分钟余量）的不读。
+2. **只认带用量的 assistant 行。** 先看这一行含不含 `"type":"assistant"` 字样，含才解析成 JSON，再确认 `type` 确实是 `assistant`，最后取 `message.usage`。
+3. **按 `message.id` 去重。** 一次请求输出了几个内容块就写几行，各行的用量基本相同。按 ID 全局去重，各行不一致时取总量最大的那行。2026-11-27 实测：不去重是 1775 行，去重后是 511 个请求。
+4. **四项相加。** Anthropic 的 `input_tokens` 不含缓存，总量是 `input_tokens`、`cache_creation_input_tokens`、`cache_read_input_tokens`、`output_tokens` 四项之和，这才和 ZCode、Codex 同口径。用量为 0 的是出错请求，不计入。
+5. **子代理也算。** `isSidechain` 为真的请求同样是真实用量。
+
+**桌面版的 Code 模式**：不往上面那个目录写，而是每天写一份用量清单，由 `claude_desktop_usage()` 读。路径是 `~/Library/Application Support/Claude-3p/local-agent-mode-sessions/<组织>/<空间>/usage-ledger/<日期>.ndjson`，旧版桌面应用的目录名是 `Claude` 而不是 `Claude-3p`，两个都会找。
+
+清单一行是一步操作，这一步里的调用按模型列在 `models` 里，每个模型条目算作一次调用。清单里也混着 Cowork 会话（`surface` 是 `cowork`），不计入。`cacheWrite5mTokens`、`cacheWrite1hTokens` 是 `cacheWriteTokens` 的细分，不再加。
+
+和别处核对的结果：2026-11-27 用 codeburn 0.9.28 独立算了一遍，命令行版在 11-27 之前的每一天 token 都一致。当天两边算法的请求数不一样，少的都是用量为 0 的那些，我们不计，它计。当天加上桌面版后相差 0.7%，来自两边的取舍不同：桌面版同时有清单和会话记录，我们只读清单，codeburn 以会话记录为主、清单补漏。清单是应用自己记的总账，覆盖最全。
+
 ## 数字怎么显示
 
-- **token 单位**：`server.py` 的 `fmt_tokens`。不足 1000M 按百万显示，如 `999.9M`；满 1000M 换算成十亿，保留两位，如 `1.55B`。签名标题和网页面板共用它。
+- **token 单位**：`server.py` 的 `fmt_tokens`。不足 1000M 按百万显示，如 `999.9M`；满 1000M 换算成十亿，保留两位，如 `1.55B`。签名标题、网页面板和菜单栏图标共用它。
 - **签名标题**：`Last 7 days: {近 7 天 tokens} tokens · code +{新增行}/-{删除行} lines`。
 - **网页面板**：页面是中文的。`<title>` 和 `og:title` 用今日数字，`og:description` 用近 7 天数字，这两组元信息是给只会抓网页的链接预览用的。页面每 60 秒自动刷新。
+
+## 菜单栏图标
+
+`menubar.py` 配合 SwiftBar 使用，直接 `import server` 复用采集逻辑，自己是纯文本下拉。菜单栏常驻今日 tokens，是 ZCode、Codex、Claude Code 三个的合计。点开依次是今日与昨日、近 7 天、来源、按天、按模型（只有 ZCode）、今天最费 token 的会话（只有 ZCode，取会话标题）、代码行数，以及打开面板和刷新的入口。
+
+每分钟刷新一次，2026-11-26 实测每次约 1.3 秒。它是 SwiftBar 另起的一个进程，不经过两个 launchd 服务，所以这三个地方的缓存各算各的，数字可能差一分钟以内的量。
+
+注意图标上的“今日”是三个工具的合计，而网页面板的今日卡片只有 ZCode，两者不是一回事。
+
+安装：
+
+1. `brew install --cask swiftbar`，打开一次，选一个插件目录。
+2. 在插件目录里放一个 `glm-usage.1m.sh`，文件名里的 `1m` 是刷新间隔，内容三行：
+
+   ```bash
+   #!/bin/bash
+   DIR="$HOME/Projects/coding-usage-card"
+   exec "$DIR/.venv/bin/python" -B "$DIR/menubar.py"
+   ```
+
+3. `open "swiftbar://refreshallplugins"`。在 SwiftBar 的设置里勾上 Launch at Login，否则重启后图标不会自己出现。
+
+直接运行 `.venv/bin/python -B menubar.py` 可以预览下拉菜单的内容。
 
 ## 运行与维护
 
@@ -242,6 +288,13 @@ launchctl list | grep com.zhangfuwei.glm
 
 # 单独看 Codex 近 7 天按天的数
 .venv/bin/python -B -c "import server; print(server.codex_daily(7))"
+
+# 单独看 Claude Code 近 7 天按天的数（命令行版 + 桌面版）
+.venv/bin/python -B -c "import server; print(server.claude_daily(7))"
+
+# 单独看其中一半：命令行版、桌面版
+.venv/bin/python -B -c "import server; print(server.claude_cli_usage(server.CLAUDE, 0))"
+.venv/bin/python -B -c "import server; print(server.claude_desktop_usage(server.CLAUDE_LEDGERS, 0))"
 
 # 看哪些仓库会被统计
 .venv/bin/python -B -c "import server; print('\n'.join(server.find_repos()))"
@@ -327,15 +380,16 @@ coding-usage-card/
 | 卡片上的数字不更新 | 日志里有没有新的 `[回调]` 行。有，说明新标题已经返回给飞书 |
 | 标题变成 `Usage service unavailable` | 括号里是异常类型。跑上面的试跑命令，看完整报错 |
 | 面板打不开 | `curl -i http://127.0.0.1:8787/`。返回 503 表示采集失败 |
-| 近 7 天合计突然少一截 | 可能是 Codex 那部分变成了 0。单独跑 `codex_daily(7)` 看结果 |
+| 近 7 天合计突然少一截 | 可能是 Codex 或 Claude Code 那部分变成了 0。分别跑 `codex_daily(7)` 和 `claude_daily(7)` 看结果 |
 | 改完代码还是老样子 | 改的如果是 `server.py`，两个进程都要重启 |
 | 改名或移动目录后服务起不来 | plist 里写的是绝对路径，不会自己跟着变。改完 plist 要注销再重新登记，见上面的命令 |
 
 ## 已知限制
 
-- **只看得到本机。** 在别的电脑上用的 ZCode 或 Codex，不会出现在这里。
+- **只看得到本机。** 在别的电脑上用的 ZCode、Codex 或 Claude Code，不会出现在这里。
 - **别处的仓库找不到。** 既不在上面说的四处的 4 层以内，也不是那些工作树所属的仓库（比如直接放在 `~/Documents` 下的仓库），不会被统计。
 - **依赖 Codex 的内部格式。** `token_usage_record` 如果在升级后改了名字，Codex 这部分会悄悄变成 0，不会报错。
+- **同样依赖 Claude Code 的内部格式。** 命令行版的 `message.usage` 字段、桌面版清单的字段名和 `surface` 的取值，升级后如果变了，Claude Code 这部分会悄悄变小或变成 0，不会报错。Claude 桌面版 2026-10-06 起，Pro 和 Max 套餐的新 Cowork 任务跑在云端，不落本地文件，本来就统计不到。留在本地的 Cowork 会话有清单也不算，这里只认 `surface` 是 `code` 的。
 - **面板没有鉴权。** 监听 `0.0.0.0:8787`，同一个网络里能连到这个端口的人都能看到面板。
 - **静态说明页里的内网地址会过期。** `.zcode-site/stage/index.html` 写死了一个内网 IP，而本机的 IP 会变，2026-11-26 已经和页面上的不一样。
 - **有几样不该提交到 git。** `.env` 是应用密钥；`logs/` 里有查看者的 open_id 和长连接地址参数；`.venv/` 是整个虚拟环境。
@@ -350,3 +404,5 @@ coding-usage-card/
 | 2026-11-26 | 近 7 天合计并入 Codex 用量；签名标题改成全英文的一个合并数字 |
 | 2026-11-26 | 目录改名为 `coding-usage-card`，plist 和本文里的路径跟着改，服务名保持原样 |
 | 2026-11-26 | git 统计范围从只看 `~/Projects` 扩大到四处，工作树归到主仓库，同一仓库只算一次 |
+| 2026-11-26 | 新增菜单栏图标 `menubar.py`，配合 SwiftBar 常驻今日 tokens，点开看明细 |
+| 2026-11-27 | 近 7 天合计并入 Claude Code 用量，命令行版和桌面版的 Code 模式都算；抽出 `window_start()` 等公共函数，Codex 的读法不变 |

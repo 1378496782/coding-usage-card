@@ -63,43 +63,47 @@ def clean_title(text, limit=30):
 
 def build():
     d = server.get_data()
-    codex = server.codex_daily(DAYS)
-    zcode = {x["date"]: x for x in d["days"]}
-    # (日期, ZCode 次数, ZCode M, Codex 次数, Codex M)，新的在前
-    days = []
-    for date in last_days(DAYS):
-        z, c = zcode.get(date), codex.get(date, [0, 0])
-        days.append((date, z["reqs"] if z else 0, z["total_m"] if z else 0.0,
-                     c[0], c[1] / 1e6))
-    # (名称, 次数, M)
-    sources = [("ZCode", sum(x[1] for x in days), round(sum(x[2] for x in days), 1)),
-               ("Codex", sum(x[3] for x in days), round(sum(x[4] for x in days), 1))]
-
-    def brief(label, x):
-        return row([label, server.fmt_tokens(x[2] + x[4]),
-                    f"ZCode {server.fmt_tokens(x[2])} · Codex {server.fmt_tokens(x[4])}"],
-                   [len(label), 7, 30])
-
     fmt = server.fmt_tokens
-    today, yesterday = days[0], days[1]
-    lines = [f":bolt.fill: {fmt(today[2] + today[4])}", "---",
-             f"ZCode + Codex 用量 · 更新于 {d['updated'][11:16]} | {DIM}"]
-    for label, x in (("今日", today), ("昨日", yesterday)):
-        lines.append(f"{brief(label, x)} | {MONO}")
+    # {来源: {日期: (次数, M)}}，只有近 DAYS 天
+    per_source = {
+        "ZCode": {x["date"]: (x["reqs"], x["total_m"]) for x in d["days"]},
+        "Codex": {k: (v[0], v[1] / 1e6) for k, v in server.codex_daily(DAYS).items()},
+        "Claude": {k: (v[0], v[1] / 1e6) for k, v in server.claude_daily(DAYS).items()},
+    }
+    names = list(per_source)
+    # [(日期, {来源: (次数, M)})]，新的在前
+    days = [(date, {s: per_source[s].get(date, (0, 0.0)) for s in names})
+            for date in last_days(DAYS)]
+
+    def total(per):  # 各来源的 M 相加
+        return sum(per[s][1] for s in names)
+
+    def calls(per):  # 各来源的次数相加
+        return sum(per[s][0] for s in names)
+
+    def parts(per):
+        return " · ".join(f"{s} {fmt(per[s][1])}" for s in names)
+
+    today, yesterday = days[0][1], days[1][1]
+    lines = [f":bolt.fill: {fmt(total(today))}", "---",
+             f"{' + '.join(names)} 用量 · 更新于 {d['updated'][11:16]} | {DIM}"]
+    for label, per in (("今日", today), ("昨日", yesterday)):
+        lines.append(f"{row([label, fmt(total(per)), parts(per)], [len(label), 7, 44])} | {MONO}")
     week = d["week"]
     lines.append(row(["近 7 天", fmt(week["total_m"]), f"{week['reqs']:,} 次"],
                      [len("近 7 天"), 7, 9]) + f" | {MONO}")
 
     lines += ["---", "来源 · 近 7 天"]
-    for name, reqs, m in sources:
-        lines.append(row(["--" + name, fmt(m), f"{reqs:,}"], [8, 7, 7]) + f" | {MONO}")
+    for name in names:
+        lines.append(row(["--" + name, fmt(sum(x[1][name][1] for x in days)),
+                          f"{sum(x[1][name][0] for x in days):,}"], [8, 7, 7]) + f" | {MONO}")
 
     lines += ["---", "按天 · 北京时间"]
-    widths = [7, 7, 7, 7, 7]
-    lines.append(row(["--日期", "合计", "ZCode", "Codex", "次数"], widths) + f" | {MONO}")
-    for x in days:
-        lines.append(row(["--" + x[0][5:], fmt(x[2] + x[4]), fmt(x[2]), fmt(x[4]),
-                          f"{x[1] + x[3]:,}"], widths) + f" | {MONO}")
+    widths = [7] * (len(names) + 3)
+    lines.append(row(["--日期", "合计", *names, "次数"], widths) + f" | {MONO}")
+    for date, per in days:
+        lines.append(row(["--" + date[5:], fmt(total(per)), *[fmt(per[s][1]) for s in names],
+                          f"{calls(per):,}"], widths) + f" | {MONO}")
 
     try:  # 下面两块读不到不影响上面的
         lines += ["---", f"按模型 · 近 7 天 · ZCode"]
