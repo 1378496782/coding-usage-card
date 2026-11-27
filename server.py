@@ -465,6 +465,15 @@ def usage_daily(now=None) -> dict:
     return _usage_cache["data"]
 
 
+def chart_version() -> str:
+    """chart.html 的版本号。页面发现它变了就重新加载自己，浮层里跟着换成新页面"""
+    try:
+        st = CHART.stat()
+    except OSError:
+        return ""
+    return f"{int(st.st_mtime)}-{st.st_size}"
+
+
 def fmt(n):
     return f"{n:,}"
 
@@ -579,7 +588,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/data.json":
             try:
-                payload = {**usage_daily(), "updated": time.strftime("%Y-%m-%d %H:%M:%S")}
+                payload = {**usage_daily(), "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
+                           "chart_version": chart_version()}
             except Exception as e:  # noqa: BLE001
                 self.send_error(503, f"data unavailable: {e}")
                 return

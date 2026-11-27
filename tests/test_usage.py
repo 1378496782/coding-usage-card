@@ -356,6 +356,17 @@ class DataTests(FakeDataMixin, unittest.TestCase):
         self.assertEqual(card["week"]["total_m"], round(tokens / 1e6, 1))
         self.assertEqual((card["week"]["commits"], card["week"]["add"], card["week"]["del"]), (2, 120, 30))
 
+    def test_chart_version_follows_the_page_file(self):
+        page = self.root / "chart.html"
+        one, two = b"<html>one</html>", b"<html>two!</html>"
+        write(page, one, mtime=1_000_000)
+        with mock.patch.object(server, "CHART", page):
+            self.assertEqual(server.chart_version(), f"1000000-{len(one)}")
+            write(page, two, mtime=1_000_000)  # 只改内容、修改时间不变，版本号也要变
+            self.assertEqual(server.chart_version(), f"1000000-{len(two)}")
+        with mock.patch.object(server, "CHART", self.root / "missing.html"):
+            self.assertEqual(server.chart_version(), "")
+
     def test_feishu_title_is_english_and_matches_card(self):
         feishu = import_feishu()
         with mock.patch.object(server, "git_daily", return_value={day(0): [2, 120, 30]}):
@@ -425,6 +436,7 @@ class HttpTests(FakeDataMixin, unittest.TestCase):
         self.assertEqual((status, "json" in ctype), (200, True))
         self.assertEqual((len(data["days"]), data["tools"]), (30, ["ZCode", "Codex", "Claude Code"]))
         self.assertIn("updated", data)
+        self.assertTrue(data["chart_version"])  # 页面靠它判断 chart.html 变没变
         self.assertEqual(data["models"]["glm-5.4"]["ZCode"][day(1)], [1, 100, 800, 100, 50])
 
     def test_chart_page_and_script(self):
