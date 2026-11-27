@@ -24,9 +24,11 @@ import server
 MONO = "font=Menlo size=13"  # 等宽字体，明细的列才对得齐
 DIM = "color=#6E6E73,#98989D"  # 浅色、深色外观各一个灰
 # 标题行带 href 和 webview=true：SwiftBar 2.1.1 左键点图标执行的就是标题行上的动作，
-# 于是左键直接弹出图表页，不用先开菜单再点一行；右键仍然是菜单
+# 于是左键直接弹出图表页，不用先开菜单再点一行；右键仍然是菜单。
+# webviewh 是整个浮层的高度：SwiftBar 2.1.1 在网页上面还有一条 32 像素的标题栏
+# （“SwiftBar: 插件名”），所以比页面设计的高度 760 多给 32
 CHART = (f"href=http://127.0.0.1:{server.PORT}/chart "
-         "webview=true webvieww=1280 webviewh=760")  # 页面按这个尺寸排的，一屏放得下
+         "webview=true webvieww=1280 webviewh=792")
 SQL_SESSIONS = (
     "SELECT COALESCE(s.title, ''), COUNT(*), SUM(u.computed_total_tokens) "
     "FROM model_usage u LEFT JOIN session s ON s.id = u.session_id "

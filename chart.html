@@ -15,10 +15,13 @@
           --hover: rgba(255, 255, 255, .07); }
 }
 * { box-sizing: border-box; }
+/* 正好铺满网页区域，多宽多高都跟着变，不出滚动条 */
+html, body { height: 100%; overflow: hidden; }
 body { margin: 0; background: var(--bg); color: var(--text);
        font: 13px/1.45 -apple-system, "PingFang SC", "Helvetica Neue", sans-serif; }
-.wrap { max-width: 1280px; margin: 0 auto; padding: 14px 18px 12px; }
-header { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
+.wrap { height: 100%; max-width: 1280px; margin: 0 auto; padding: 14px 18px 12px;
+        display: flex; flex-direction: column; }
+header { flex: none; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
 h1 { font-size: 16px; font-weight: 650; margin: 0; }
 h2 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 0 0 6px; letter-spacing: .02em; }
 .tabs { display: flex; gap: 2px; background: var(--card); border-radius: 8px; padding: 2px; }
@@ -29,12 +32,17 @@ h2 { font-size: 12px; font-weight: 600; color: var(--muted); margin: 0 0 6px; le
 .muted { color: var(--muted); }
 a { color: #38bdf8; }
 .card { background: var(--card); border-radius: 10px; padding: 10px 12px; }
-.summary { display: flex; gap: 26px; align-items: baseline; margin-bottom: 10px; padding: 7px 12px;
-           white-space: nowrap; }
+.summary { flex: none; display: flex; gap: 26px; align-items: baseline; margin-bottom: 10px; padding: 7px 12px;
+           white-space: nowrap; overflow: hidden; }
 .summary b { font-size: 20px; font-weight: 700; margin-left: 5px; font-variant-numeric: tabular-nums; }
-.row { display: grid; grid-template-columns: 1fr 390px; gap: 10px; align-items: stretch; }
-#chart { height: 560px; }
-#rank { height: 560px; overflow-y: auto; }
+/* 两张卡片平分剩下的高度：左边是图，右边是排行 */
+.row { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(0, 1fr) 390px; gap: 10px;
+       align-items: stretch; margin-bottom: 10px; }
+.row > .card { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+h2 { flex: none; }
+.chart-box { position: relative; flex: 1; min-height: 0; }
+#chart { position: absolute; inset: 0; }
+#rank { flex: 1; min-height: 0; overflow-y: auto; }
 .rk { padding: 3px 6px; border-radius: 8px; }
 .rk:hover { background: var(--hover); }
 .rk.nested { display: flex; justify-content: space-between; gap: 10px; padding: 1px 6px 1px 24px;
@@ -48,7 +56,7 @@ a { color: #38bdf8; }
 .tr { flex: 1; height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
 .tr b { display: block; height: 100%; border-radius: 4px; }
 .sub { color: var(--muted); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.foot { display: flex; gap: 14px; flex-wrap: wrap; color: var(--muted); font-size: 11px; margin-top: 8px; }
+.foot { flex: none; display: flex; gap: 14px; flex-wrap: wrap; color: var(--muted); font-size: 11px; margin-top: 8px; }
 </style>
 </head>
 <body>
@@ -71,7 +79,7 @@ a { color: #38bdf8; }
   <div class="card summary" id="summary"></div>
 
   <div class="row">
-    <div class="card"><h2 id="chart-title"></h2><div id="chart"></div></div>
+    <div class="card"><h2 id="chart-title"></h2><div class="chart-box"><div id="chart"></div></div></div>
     <div class="card"><h2 id="rank-title"></h2><div id="rank"></div></div>
   </div>
 
@@ -79,7 +87,7 @@ a { color: #38bdf8; }
     <span>口径：输入（含缓存读写）+ 输出，与签名卡、菜单栏数字一致</span>
     <span>按北京时间归天</span>
     <span>只统计这台 Mac</span>
-    <span>每 60 秒自动刷新</span>
+    <span>打开时刷新，开着时每 60 秒一次</span>
   </div>
 </div>
 
@@ -241,8 +249,9 @@ function modelsOfTool(tool, dates) {
 }
 
 function rankList(dates, keys) {
-  // 每行连「其他」在内一共 limit + 1 行，要在一屏里放得下
-  const room = Math.floor(document.getElementById("rank").clientHeight / 46) - 1;
+  // 每行连「其他」在内一共 limit + 1 行，要在这个卡片里放得下
+  const height = document.getElementById("rank").clientHeight || 560;
+  const room = Math.floor(height / 46) - 1;
   const shown = keys.slice(0, Math.min(MAX_ROWS, Math.max(room, 1)));
   const rest = keys.slice(shown.length);
   const rows = shown.concat(rest.length
@@ -326,10 +335,20 @@ for (const [id, key] of [["range", "days"], ["mode", "mode"]]) {
     render();
   });
 }
-window.addEventListener("resize", () => chart.resize());
-matchMedia("(prefers-color-scheme: dark)").addEventListener("change", render);
+// 图的大小取自容器。页面刚加载时合计、标题这些文字还没填进来，容器比最后的高；
+// 浮层的尺寸也可能在加载完之后才定下来。所以容器尺寸一变，就让图重新量一遍再重画
+let redrawQueued = false;
+new ResizeObserver(() => {
+  if (redrawQueued) return;
+  redrawQueued = true;
+  requestAnimationFrame(() => { redrawQueued = false; chart.resize(); render(); });
+}).observe(document.querySelector(".chart-box"));
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", render);  // 外观变了颜色要重取
+// 浮层关着的时候 SwiftBar 并不销毁这个页面，所以不看的时候不请求；
+// 一打开（页面重新可见）立刻刷新一次，开着的时候每 60 秒一次
+document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });
 load();
-setInterval(load, 60000);
+setInterval(() => { if (!document.hidden) load(); }, 60000);
 </script>
 </body>
 </html>

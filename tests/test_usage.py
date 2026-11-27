@@ -369,7 +369,8 @@ class DataTests(FakeDataMixin, unittest.TestCase):
             out = menubar.build()
         title = out[0]
         self.assertTrue(title.startswith(":bolt.fill: 2.60B | "), title)  # 今天三个工具之和
-        for param in ("href=http://127.0.0.1:8787/chart", "webview=true", "webvieww=1280", "webviewh=760"):
+        # 792 是整个浮层的高度，减去 SwiftBar 的 32 像素标题栏，网页正好是页面设计的 760 高
+        for param in ("href=http://127.0.0.1:8787/chart", "webview=true", "webvieww=1280", "webviewh=792"):
             self.assertIn(param, title)
         # 图表里已有的数字，菜单里不再重复一遍
         self.assertEqual([x for x in out[1:] if x.startswith(
