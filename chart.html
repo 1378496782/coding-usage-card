@@ -22,7 +22,6 @@ body { margin: 0; background: var(--bg); color: var(--text);
 .wrap { height: 100%; max-width: 1280px; margin: 0 auto; padding: 14px 18px 12px;
         display: flex; flex-direction: column; }
 header { flex: none; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
-h1 { font-size: 16px; font-weight: 650; margin: 0; }
 h2 { flex: none; font-size: 12px; font-weight: 600; color: var(--muted); margin: 0 0 6px; letter-spacing: .02em; }
 h2.gap { margin-top: 10px; }
 .tabs { display: flex; gap: 2px; background: var(--card); border-radius: 8px; padding: 2px; }
@@ -31,7 +30,6 @@ h2.gap { margin-top: 10px; }
 .tabs button.on { background: var(--text); color: var(--bg); }
 .spacer { flex: 1; }
 .muted { color: var(--muted); }
-a { color: #38bdf8; }
 .card { background: var(--card); border-radius: 10px; padding: 10px 12px; }
 .summary { flex: none; display: flex; gap: 26px; align-items: baseline; margin-bottom: 10px; padding: 7px 12px;
            white-space: nowrap; overflow: hidden; }
@@ -74,7 +72,6 @@ a { color: #38bdf8; }
 <body>
 <div class="wrap">
   <header>
-    <h1 id="title">按模型看 token 用量</h1>
     <div class="tabs" id="mode">
       <button data-mode="model" class="on">按模型</button>
       <button data-mode="tool">按工具</button>
@@ -85,7 +82,6 @@ a { color: #38bdf8; }
     </div>
     <span class="spacer"></span>
     <span class="muted" id="updated"></span>
-    <a href="/">完整面板</a>
   </header>
 
   <div class="card summary" id="summary"></div>
@@ -389,7 +385,6 @@ function render() {
   rankList(dates, keys);
   document.getElementById("chart-title").textContent = `每天的 token 用量 · 近 ${state.days} 天`;
   document.getElementById("rank-title").textContent = `${kindName()}排行 · 近 ${state.days} 天`;
-  document.getElementById("title").textContent = `按${kindName()}看 token 用量`;
 }
 
 async function load() {

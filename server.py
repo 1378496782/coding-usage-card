@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""GLM Coding 用量实时卡片服务
+"""本机 AI 编码用量（ZCode、Codex、Claude Code）：签名卡的数据和图表页的服务
 
 数据源:
   - ~/.zcode/cli/db/db.sqlite 的 model_usage 表（调用次数 / token 总量）
@@ -8,10 +8,12 @@
     用量清单（近 7 天合计里的 Claude Code 用量）
   - 本机 git 仓库的提交统计（代码增删行数），找哪些仓库见 find_repos()
 
-用法: 飞书个性签名里放本服务 URL，链接预览卡片显示实时数字。
-页面带 og:title 等元信息，签名预览渲染的就是这些实时数字。
-菜单栏图标点开的图表页也在这个服务上：/chart 是页面，/data.json 是它的数据，
-两者只允许本机访问。
+两个进程共用这一个文件：
+  - feishu_link_preview.py 是飞书签名卡的回调，直接 import 这里的 get_data()，
+    数字不经过网页
+  - 本文件作为服务运行时，只给菜单栏图标点开的图表页提供东西：/chart 是页面，
+    /data.json 是它的数据，/static/ 是画图用的脚本。只监听 127.0.0.1。
+  以前这里还有一个对局域网开放的网页面板（/），2026-11-28 去掉了，/ 现在转到图表页。
 """
 import calendar
 import json
@@ -42,6 +44,8 @@ PORT = 8787
 TZ = 28800  # UTC+8
 CACHE_TTL = 60  # 数据缓存秒数
 USAGE_DAYS = 30  # 图表数据覆盖的天数
+GIT_CACHE = HERE / ".cache" / "git-stats.json"  # 代码增删行数的缓存，见 git_daily()
+GIT_CACHE_TTL = 1800  # 秒。提交不会那么频繁，半小时算一次就够
 CHART = HERE / "chart.html"
 STATIC = HERE / "static"
 
@@ -93,8 +97,42 @@ def find_repos(groups=None) -> list:
     return sorted(repos)
 
 
-def git_daily(days: int) -> dict:
-    """近 N 天各日代码增删行数 {日期: (提交数, 新增, 删除)}"""
+def git_daily(days: int, now=None) -> dict:
+    """近 N 天各日代码增删行数 {日期: [提交数, 新增, 删除]}，结果缓存半小时
+
+    现算一遍要把找到的仓库挨个跑一次 git log（2026-11-28 实测 12 个仓库约 0.8 秒），
+    而代码行数只在提交之后才会变，所以算完存进 GIT_CACHE，半小时内再要就直接用。
+    签名卡和菜单栏图标是两个进程，都走这里，缓存对两边都管用。缓存读不出来或坏了，
+    就当没有，现算一遍。
+    """
+    now = time.time() if now is None else now
+    cached = _read_git_cache(now)
+    if cached is not None and cached[0] == days:
+        return dict(cached[1])
+    stats = git_daily_now(days)
+    try:
+        GIT_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        pending = GIT_CACHE.with_name(GIT_CACHE.name + ".tmp")
+        pending.write_text(json.dumps({"ts": now, "days": days, "stats": stats}))
+        pending.replace(GIT_CACHE)  # 先写临时文件再改名，别的进程不会读到写了一半的
+    except OSError:
+        pass
+    return dict(stats)
+
+
+def _read_git_cache(now: float):
+    """缓存里有半小时内的结果就返回 (天数, {日期: [...]})，否则返回 None"""
+    try:
+        data = json.loads(GIT_CACHE.read_text())
+        if not isinstance(data, dict) or now - data.get("ts", 0) > GIT_CACHE_TTL:
+            return None
+        return data["days"], {day: list(row) for day, row in data["stats"].items()}
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def git_daily_now(days: int) -> dict:
+    """近 N 天各日代码增删行数 {日期: [提交数, 新增, 删除]}，每次都现算"""
     stats: dict[str, list] = {}
     for repo in find_repos():
         try:
@@ -474,65 +512,20 @@ def chart_version() -> str:
     return f"{int(st.st_mtime)}-{st.st_size}"
 
 
-def fmt(n):
-    return f"{n:,}"
-
-
 def fmt_tokens(total_m):
     """token 总量（单位 M）：不足 1000M 显示 M，达到 1000M 换算成 B"""
     return f"{total_m:.1f}M" if total_m < 1000 else f"{total_m / 1000:.2f}B"
-
-
-PAGE = """<!DOCTYPE html>
-<html lang="zh">
-<head>
-<meta charset="utf-8">
-<meta property="og:title" content="{title}">
-<meta property="og:description" content="{desc}">
-<meta http-equiv="refresh" content="60">
-<title>{title}</title>
-<style>
-body {{ font-family: -apple-system, "PingFang SC", sans-serif;
-       background: #0f172a; color: #e2e8f0; margin: 0; }}
-.wrap {{ max-width: 640px; margin: 0 auto; padding: 24px 16px; }}
-h1 {{ font-size: 20px; margin: 0 0 4px; }}
-.sub {{ color: #94a3b8; font-size: 13px; margin-bottom: 20px; }}
-.cards {{ display: flex; gap: 12px; margin-bottom: 20px; }}
-.card {{ flex: 1; background: #1e293b; border-radius: 12px; padding: 14px; }}
-.card .v {{ font-size: 26px; font-weight: 700; color: #38bdf8; }}
-.card .k {{ font-size: 12px; color: #94a3b8; margin-top: 2px; }}
-table {{ width: 100%; border-collapse: collapse; font-size: 14px; }}
-th, td {{ padding: 8px 6px; text-align: right; border-bottom: 1px solid #1e293b; }}
-th {{ color: #94a3b8; font-weight: 500; }}
-td:first-child, th:first-child {{ text-align: left; }}
-.plus {{ color: #4ade80; }} .minus {{ color: #f87171; }}
-.foot {{ color: #64748b; font-size: 12px; margin-top: 16px; }}
-</style>
-</head>
-<body>
-<div class="wrap">
-  <h1>GLM Coding 实时用量</h1>
-  <div class="sub">数据源：本机 ZCode model_usage + Codex、Claude Code 会话记录 + git 提交 · 刷新于 {updated}</div>
-  <div class="cards">
-    <div class="card"><div class="v">{today_reqs}</div><div class="k">今日调用次数</div></div>
-    <div class="card"><div class="v">{today_tokens}</div><div class="k">今日 tokens 总量</div></div>
-    <div class="card"><div class="v"><span class="plus">+{week_add_s}</span> <span class="minus">-{week_del_s}</span></div><div class="k">近7天代码增删</div></div>
-  </div>
-  <table>
-    <tr><th>日期</th><th>调用次数</th><th>tokens</th><th>提交</th><th>+新增</th><th>-删除</th></tr>
-    {rows}
-  </table>
-  <div class="foot">近 7 天合计（含 Codex、Claude Code）：{week_reqs} 次 · {week_tokens} tokens · {week_commits} 次提交</div>
-</div>
-</body>
-</html>"""
 
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urlsplit(self.path).path
         if path == "/":
-            self.serve_panel()
+            # 网页面板 2026-11-28 去掉了，旧链接和书签转到图表页
+            self.send_response(302)
+            self.send_header("Location", "/chart")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
         elif path in ("/data.json", "/chart") or path.startswith("/static/"):
             self.serve_chart(path)
         else:
@@ -553,36 +546,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_bytes(body, content_type)
 
-    def serve_panel(self):
-        try:
-            d = get_data()
-        except Exception as e:  # noqa: BLE001
-            self.send_error(503, f"data unavailable: {e}")
-            return
-        rows = "\n".join(
-            f"<tr><td>{x['date'][5:]}</td><td>{fmt(x['reqs'])}</td>"
-            f"<td>{fmt_tokens(x['total_m'])}</td><td>{x['commits']}</td>"
-            f"<td class='plus'>+{fmt(x['add'])}</td>"
-            f"<td class='minus'>-{fmt(x['del'])}</td></tr>"
-            for x in d["days"]
-        )
-        html_text = PAGE.format(
-            title=f"GLM 今日 {fmt(d['today_reqs'])} 次 · {fmt_tokens(d['today_total_m'])} tokens",
-            desc=f"近7天 {fmt(d['week']['reqs'])} 次 · {fmt_tokens(d['week']['total_m'])} tokens · 代码 +{fmt(d['week']['add'])}/-{fmt(d['week']['del'])}",
-            today_reqs=fmt(d["today_reqs"]),
-            today_tokens=fmt_tokens(d["today_total_m"]),
-            week_add_s=fmt(d["week"]["add"]),
-            week_del_s=fmt(d["week"]["del"]),
-            week_reqs=fmt(d["week"]["reqs"]),
-            week_tokens=fmt_tokens(d["week"]["total_m"]),
-            week_commits=fmt(d["week"]["commits"]),
-            rows=rows,
-            updated=d["updated"],
-        ).encode("utf-8")
-        self.send_bytes(html_text, "text/html; charset=utf-8")
-
     def serve_chart(self, path):
-        # 图表页只给本机看：面板对外没有鉴权，按天按工具的明细不跟着一起暴露
+        # 服务本来就只监听 127.0.0.1，这里再拦一道：按天按模型的明细只给本机看
         if self.client_address[0] != "127.0.0.1":
             self.send_error(403, "the chart is only available on this Mac")
             return
@@ -611,5 +576,6 @@ class Handler(BaseHTTPRequestHandler):
 
 
 if __name__ == "__main__":
-    print(f"serving on 0.0.0.0:{PORT}")
-    ThreadingHTTPServer(("0.0.0.0", PORT), Handler).serve_forever()
+    # 只监听本机：图表页是给菜单栏图标用的，别的机器连不上
+    print(f"serving on 127.0.0.1:{PORT}")
+    ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

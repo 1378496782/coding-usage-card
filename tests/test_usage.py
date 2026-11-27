@@ -9,6 +9,7 @@
 """
 import calendar
 import datetime
+import http.client
 import http.server
 import json
 import os
@@ -236,7 +237,8 @@ class FakeDataMixin:
         self.addCleanup(shutil.rmtree, self.root, True)
         db, codex, claude, ledgers = build_fake_usage(self.root, time.time())
         patcher = mock.patch.multiple(
-            server, DB=db, CODEX=codex, CLAUDE=claude, CLAUDE_LEDGERS=ledgers)
+            server, DB=db, CODEX=codex, CLAUDE=claude, CLAUDE_LEDGERS=ledgers,
+            GIT_CACHE=self.root / "git-stats.json")  # 代码行数的缓存也放临时目录，不碰真的
         patcher.start()
         self.addCleanup(patcher.stop)
         # collect() 里的 SQL 用真实时钟，所以数据按真实的“今天”造；缓存每次从零开始
@@ -367,6 +369,30 @@ class DataTests(FakeDataMixin, unittest.TestCase):
         with mock.patch.object(server, "CHART", self.root / "missing.html"):
             self.assertEqual(server.chart_version(), "")
 
+    def test_git_stats_are_cached_for_half_an_hour(self):
+        calls = []
+
+        def compute(days):
+            calls.append(days)
+            return {"2026-11-27": [1, 10, 2]}
+
+        now = time.time()
+        with mock.patch.object(server, "git_daily_now", side_effect=compute):
+            self.assertEqual(server.git_daily(7, now=now), {"2026-11-27": [1, 10, 2]})
+            server.git_daily(7, now=now + 60).clear()  # 返回的是副本，清空它弄不坏缓存
+            self.assertEqual(server.git_daily(7, now=now + 120), {"2026-11-27": [1, 10, 2]})
+            self.assertEqual(calls, [7])  # 半小时之内没有再跑 git
+            server.git_daily(7, now=now + server.GIT_CACHE_TTL + 1)  # 过了半小时才重算
+            self.assertEqual(calls, [7, 7])
+            server.git_daily(30, now=now + server.GIT_CACHE_TTL + 2)  # 天数不一样，另算
+            self.assertEqual(calls, [7, 7, 30])
+        self.assertEqual(json.loads(server.GIT_CACHE.read_text())["days"], 30)
+        server.GIT_CACHE.write_text("坏掉的缓存")  # 缓存读不出来就当没有，照常现算
+        with mock.patch.object(server, "git_daily_now", side_effect=compute):
+            self.assertEqual(server.git_daily(7, now=now + server.GIT_CACHE_TTL + 3),
+                             {"2026-11-27": [1, 10, 2]})
+        self.assertEqual(calls, [7, 7, 30, 7])
+
     def test_feishu_title_is_english_and_matches_card(self):
         feishu = import_feishu()
         with mock.patch.object(server, "git_daily", return_value={day(0): [2, 120, 30]}):
@@ -391,8 +417,18 @@ class DataTests(FakeDataMixin, unittest.TestCase):
         self.assertEqual(session.count("|"), 1)  # 标题里的竖线已被换掉，只剩参数分隔符
         self.assertIn("改签名卡 / 大小显示", session)
         self.assertIn("代码近 7 天  +120 / -30 行 · 2 次提交", out)
-        self.assertIn("打开完整面板 | href=http://127.0.0.1:8787/", out)
+        self.assertIn("在浏览器里打开图表 | href=http://127.0.0.1:8787/chart", out)
         self.assertIn("刷新 | refresh=true", out)
+        self.assertNotIn("面板", "\n".join(out))  # 网页面板去掉了
+
+    def test_menubar_code_week_matches_card(self):
+        # 第 7 天前那一天的数在“近 7×24 小时”里，但不在“今天和前 6 个自然日”里，两边都不该算
+        stats = {day(0): [2, 120, 30], day(1): [1, 10, 5], day(7): [9, 999, 999]}
+        with mock.patch.object(server, "git_daily", return_value=stats):
+            self.assertEqual(menubar.code_week(), (3, 130, 35))
+            card = server.get_data()
+        self.assertEqual((card["week"]["commits"], card["week"]["add"], card["week"]["del"]),
+                         (3, 130, 35))
 
     def test_menubar_keeps_chart_when_data_fails(self):
         read_fd, write_fd = os.pipe()
@@ -446,10 +482,16 @@ class HttpTests(FakeDataMixin, unittest.TestCase):
         status, ctype, body = self.get("/static/echarts.min.js")
         self.assertEqual((status, "javascript" in ctype, len(body) > 900_000), (200, True, True))
 
-    def test_panel_still_served(self):
-        status, ctype, body = self.get("/")
-        self.assertEqual((status, "html" in ctype), (200, True))
-        self.assertIn("2.60B".encode(), body)
+    def test_root_redirects_to_chart(self):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:  # 不跟着跳转，看的是第一跳
+            conn.request("GET", "/")
+            resp = conn.getresponse()
+            self.assertEqual((resp.status, resp.getheader("Location")), (302, "/chart"))
+        finally:
+            conn.close()
+        status, ctype, body = self.get("/")  # 跟着跳过去就是图表页
+        self.assertEqual((status, b"/static/echarts.min.js" in body), (200, True))
 
     def test_unknown_and_escaping_paths_are_rejected(self):
         for path in ("/nope", "/static/nope.js", "/static/../server.py",
@@ -469,7 +511,7 @@ class HttpTests(FakeDataMixin, unittest.TestCase):
                 handler.refused = []
                 handler.send_error = lambda code, message=None, explain=None: handler.refused.append(code)
                 handler.serve_chart(path)
-                self.assertEqual(handler.refused, [403])  # 面板（/）不在这里，本来就不限本机
+                self.assertEqual(handler.refused, [403])
 
 
 if __name__ == "__main__":

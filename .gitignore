@@ -3,3 +3,4 @@
 logs
 .zcode-site
 __pycache__
+.cache
