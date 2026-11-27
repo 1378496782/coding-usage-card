@@ -14,8 +14,8 @@ Last 7 days: 1.92B tokens · code +24,473/-6,506 lines
 
 - **签名卡**：全英文的一行标题，内容是近 7 天的 tokens 合计数和代码增删行数。
 - **网页面板**：浏览器打开 `http://<本机内网 IP>:8787`，有三张卡片、一张每日明细表和近 7 天合计。
-- **菜单栏图标**（可选）：macOS 菜单栏常驻今日 tokens，点开是明细，见「菜单栏图标」一节。
-- **图表页**（可选）：每天乘以工具的柱状图、token 构成和明细表，嵌在菜单栏图标里，见「图表页」一节。
+- **菜单栏图标**（可选）：macOS 菜单栏常驻今日 tokens，左键点图标直接弹出图表页，右键是只放图表里没有的内容的菜单，见「菜单栏图标」一节。
+- **图表页**（可选）：看各个模型用了多少 token——每天乘以模型的柱状图、模型排行，嵌在菜单栏图标里，见「图表页」一节。
 
 文中的图是 Mermaid，GitHub、GitLab、Obsidian 能直接显示，VS Code 需要装 Mermaid 预览插件。
 
@@ -46,9 +46,9 @@ flowchart TB
     Browser -->|"HTTP GET /chart、/data.json<br/>只应答本机"| Panel
     Preview -->|"import"| Collect
     Panel -->|"调用"| Collect
-    Collect -->|"调用次数、tokens"| ZCode
-    Collect -->|"每次请求的 tokens"| Codex
-    Collect -->|"每次请求、每次调用的 tokens"| Claude
+    Collect -->|"调用次数、tokens、模型"| ZCode
+    Collect -->|"每次请求的 tokens、模型"| Codex
+    Collect -->|"每次请求、每次调用的<br/>tokens、模型"| Claude
     Collect -->|"提交数、增删行"| Git
 
     classDef feishu fill:#FFD8A8,stroke:#333,stroke-width:2px,color:#000
@@ -229,16 +229,43 @@ Claude Code 的用量记在两个地方，读法不同，由 `claude_daily()` �
 
 和别处核对的结果：2026-11-27 用 codeburn 0.9.28 独立算了一遍，命令行版在 11-27 之前的每一天 token 都一致。当天两边算法的请求数不一样，少的都是用量为 0 的那些，我们不计，它计。当天加上桌面版后相差 0.7%，来自两边的取舍不同：桌面版同时有清单和会话记录，我们只读清单，codeburn 以会话记录为主、清单补漏。清单是应用自己记的总账，覆盖最全。
 
+## 按模型怎么分
+
+图表页的重点是各个模型用了多少。签名卡和网页面板不看这一层，它们用的还是 `collect()`。
+
+`usage_daily()` 采近 30 天，每条用量都带着模型名，再合成两张表：
+
+```python
+u = server.usage_daily()
+u["days"]        # 30 个日期，升序，最后一个是今天（北京时间）
+u["tools"]       # ["ZCode", "Codex", "Claude Code"]
+u["usage"]["Codex"]["2026-11-26"]              # [调用数, 非缓存输入, 缓存读, 缓存写, 输出]
+u["models"]["GLM-5.4"]["ZCode"]["2026-11-26"]  # 同一种结构，多一层工具
+```
+
+模型名从哪来：
+
+| 工具 | 模型名取自 | 注意 |
+|---|---|---|
+| ZCode | 用量库的 `model_id`，取最后一段 | 有几条老记录存成了“提供方/模型”的样子 |
+| Codex | 用量记录前面最近的一条 `turn_context` 里的 `payload.model` | 用量记录本身不带模型名。前面没有 `turn_context` 的算没有模型名 |
+| Claude Code 命令行版 | `message.model` | |
+| Claude 桌面版 | 清单里 `models` 的键 | |
+
+归并在 `group_by_model()` 里做：模型名不分大小写，`glm-5.4` 和 `GLM-5.4` 算同一个，显示时用先出现的写法；没有模型名的记在 `(未知)` 下。同一个模型被几个工具都用过，在它下面按工具分开。所有模型的数加起来等于所有工具的数，逐天相等，`tests/test_usage.py` 里有这条断言。
+
+和 codeburn 0.9.28 的独立结果核对过（2026-11-27，11-01 到 11-26）：16 组“工具 × 模型”里，ZCode 的 5 组和 Claude Code 的 7 组 token 完全一致，Codex 的 3 组里 1 组一致、2 组相差不到 0.2%。剩下那一组是 ZCode 里 3 条没有模型名、用量为 0 的老记录，图表页不列用量为 0 的模型。
+
 ## 数字怎么显示
 
 - **token 单位**：`server.py` 的 `fmt_tokens`。不足 1000M 按百万显示，如 `999.9M`；满 1000M 换算成十亿，保留两位，如 `1.55B`。签名标题、网页面板和菜单栏图标共用它。
 - **签名标题**：`Last 7 days: {近 7 天 tokens} tokens · code +{新增行}/-{删除行} lines`。
 - **网页面板**：页面是中文的。`<title>` 和 `og:title` 用今日数字，`og:description` 用近 7 天数字，这两组元信息是给只会抓网页的链接预览用的。页面每 60 秒自动刷新。
-- **图表页**：口径和上面完全一样，只是把 token 拆成四类给图和表用，见下一节的「四类 token」。
+- **图表页**：口径和上面完全一样，另外按模型分开，见「按模型怎么分」。
 
 ## 四类 token
 
-图表页和菜单栏图标把每个工具每天的 token 拆成四类，四类相加就是签名卡上的那个合计：
+`/data.json` 把每个工具、每个模型每天的 token 拆成四类，四类相加就是签名卡上的那个合计：
 
 | 类别 | 含义 |
 |---|---|
@@ -257,26 +284,34 @@ Claude Code 的用量记在两个地方，读法不同，由 `claude_daily()` �
 
 ## 图表页
 
-`chart.html` 由网页面板那个服务一并提供，图用开源的 [Apache ECharts](https://echarts.apache.org/) 画，脚本放在 `static/echarts.min.js`，不联网取。数据来自 `/data.json`，内容是 `server.py` 的 `usage_daily()` 采的近 30 天：每个工具每天的调用数和四类 token。
+`chart.html` 由网页面板那个服务一并提供，图用开源的 [Apache ECharts](https://echarts.apache.org/) 画，脚本放在 `static/echarts.min.js`，不联网取。数据来自 `/data.json`，内容是 `server.py` 的 `usage_daily()` 采的近 30 天，结构见「按模型怎么分」。
 
-页面上有：
+页面上只有三块，一屏放得下（按 1280×760 排的）：
 
-- **三张数字卡**：今日、昨日、所选区间的 token 合计，下面一行列出各工具多少。
-- **每天的 token 用量**：堆叠柱状图，可以在“按工具”和“按类别”两种堆法之间切换，区间可以选近 7 天或近 30 天。鼠标停在某一天上，显示当天的分项。
-- **token 构成**：每个工具一条横向的百分比条，四类各占多少。
-- **明细表**：每个工具一行，调用数、四类 token、合计、占比。
+- **一行合计**：今日、所选区间的 token 合计，后面跟一个缓存读占比和调用次数。token 构成和调用次数在页面上只有这一处，只做粗略展示。
+- **每天的 token 用量**：堆叠柱状图，一种颜色是一个模型，柱子顶上标当天的合计。默认“按模型”，可以切成“按工具”；区间可选近 7 天或近 30 天。鼠标停在某一天上，显示当天各分项的数和占比。模型超过 8 个时，其余并成“其他”。
+- **模型排行**：按 token 从多到少，条的长短按第一名算，右边是 token 数和占比，小字是调用次数；一个模型被几个工具都用过时，标出各占多少。切到“按工具”时，每个工具下面接着列出它最常用的 4 个模型，颜色和“按模型”视图里一致。
 
-页面跟随系统的深色或浅色外观，每 60 秒自动刷新。`/chart`、`/data.json`、`/static/` 这三个路径只应答来自 `127.0.0.1` 的请求，用别的地址访问返回 403。原因是网页面板监听 `0.0.0.0` 且没有鉴权，按天按工具的明细不跟着一起对外。
+页面跟随系统的深色或浅色外观，每 60 秒自动刷新。`/chart`、`/data.json`、`/static/` 这三个路径只应答来自 `127.0.0.1` 的请求，用别的地址访问返回 403。原因是网页面板监听 `0.0.0.0` 且没有鉴权，按天按模型的明细不跟着一起对外。
 
-图表页有两个打开方式：在菜单栏图标里点最上面那行“用量图表”，或者用浏览器打开 `http://127.0.0.1:8787/chart`。
+图表页有两个打开方式：左键点菜单栏图标（见下一节），或者用浏览器打开 `http://127.0.0.1:8787/chart`。
 
 ## 菜单栏图标
 
-`menubar.py` 配合 SwiftBar 使用，直接 `import server` 复用采集逻辑，自己是纯文本下拉。菜单栏常驻今日 tokens，是 ZCode、Codex、Claude Code 三个的合计。点开第一行是“用量图表”，往下依次是今日与昨日、近 7 天、来源、按天、按模型（只有 ZCode）、今天最费 token 的会话（只有 ZCode，取会话标题）、代码行数，以及打开面板和刷新的入口。
+`menubar.py` 配合 SwiftBar 使用，直接 `import server` 复用采集逻辑。菜单栏常驻今日 tokens，是 ZCode、Codex、Claude Code 三个的合计。
 
-“用量图表”那一行用的是 SwiftBar 的 `webview` 参数：一行里带 `href=` 和 `webview=true`，点了不跳去浏览器，而是由 SwiftBar 在图标下方弹出一张网页浮层，`webvieww`、`webviewh` 设宽高。它显示的就是「图表页」那一节说的页面，所以图表页必须在运行，点了才有东西。
+- **左键点图标**：直接弹出图表页，不用先开菜单再点一行。
+- **右键点图标**：出菜单，只放图表里没有的内容——今天最费 token 的会话（只有 ZCode，取会话标题）、代码行数，以及打开完整面板和刷新的入口。今日、近 7 天、按天、按模型这些图表里都有了，菜单里不再重复一遍。
 
-今日、昨日、来源、按天这些数字和图表页取自同一个函数 `server.usage_daily()`，两边不会对不上。
+左键出图表靠的是 SwiftBar 的两样东西。一是 `webview` 参数：一行里带 `href=` 和 `webview=true`，点了不跳去浏览器，而是由 SwiftBar 在图标下方弹出一张网页浮层，`webvieww`、`webviewh` 设宽高。二是 SwiftBar 2.1.1 的行为（读它的源码 `MenuBarItem.swift` 里的 `barItemClicked` 确认过）：左键点图标时执行的是标题行上的动作，标题行没有动作才打开菜单；右键总是打开菜单。所以 `href` 和 `webview` 要写在第一行，也就是图标自己那一行：
+
+```
+:bolt.fill: 454.4M | href=http://127.0.0.1:8787/chart webview=true webvieww=1280 webviewh=760
+```
+
+浮层显示的就是「图表页」那一节说的页面，所以图表页必须在运行，点了才有东西。数据读失败时图标显示“读取失败”，左键照样能打开图表页。
+
+图标上的数和图表页取自同一个函数 `server.usage_daily()`，两边不会对不上。
 
 每分钟刷新一次，2026-11-27 实测每次约 1 秒。它是 SwiftBar 另起的一个进程，不经过两个 launchd 服务，所以这几个地方的缓存各算各的，数字可能差一分钟以内的量。
 
@@ -295,7 +330,7 @@ Claude Code 的用量记在两个地方，读法不同，由 `claude_daily()` �
 
 3. `open "swiftbar://refreshallplugins"`。在 SwiftBar 的设置里勾上 Launch at Login，否则重启后图标不会自己出现。
 
-直接运行 `.venv/bin/python -B menubar.py` 可以预览下拉菜单的内容。
+直接运行 `.venv/bin/python -B menubar.py` 可以预览给 SwiftBar 的内容：第一行是图标，`---` 之后是右键菜单。
 
 ## 运行与维护
 
@@ -339,6 +374,12 @@ launchctl list | grep com.zhangfuwei.glm
 
 # 图表页的数据：近 30 天，每天 × 工具 × 四类 token（这里只打印 Codex 那 7 天）
 .venv/bin/python -B -c "import server; print(server.collect_usage(7)['usage']['Codex'])"
+
+# 按模型：近 30 天各模型多少 token（M），从多到少
+.venv/bin/python -B -c "import server; u = server.usage_daily(); print(sorted(((round(sum(sum(r[1:]) for t in m.values() for r in t.values()) / 1e6, 1), k) for k, m in u['models'].items()), reverse=True))"
+
+# 跑测试：三个来源的读法、按天按模型的汇总、签名卡标题、菜单栏输出、网页路由
+.venv/bin/python -B -m unittest discover -s tests -v
 
 # 看哪些仓库会被统计
 .venv/bin/python -B -c "import server; print('\n'.join(server.find_repos()))"
@@ -400,9 +441,11 @@ coding-usage-card/
 ├── server.py                # 采集数据 + 网页面板
 ├── feishu_link_preview.py   # 飞书链接预览回调
 ├── menubar.py               # 菜单栏图标的数据脚本，配合 SwiftBar 使用
-├── chart.html               # 图表页，菜单栏图标里点「用量图表」时显示
+├── chart.html               # 图表页，左键点菜单栏图标时显示，看各个模型的用量
 ├── static/
 │   └── echarts.min.js       # Apache ECharts 6.1.0，画图用的开源库，不联网取
+├── tests/
+│   └── test_usage.py        # 回归测试，用现造的临时数据，不读本机真实的用量
 ├── README.md
 ├── .env                     # 飞书应用凭证，只放本机
 ├── .gitignore
@@ -427,7 +470,8 @@ coding-usage-card/
 | 卡片上的数字不更新 | 日志里有没有新的 `[回调]` 行。有，说明新标题已经返回给飞书 |
 | 标题变成 `Usage service unavailable` | 括号里是异常类型。跑上面的试跑命令，看完整报错 |
 | 面板打不开 | `curl -i http://127.0.0.1:8787/`。返回 503 表示采集失败 |
-| 图表页是空的，或者菜单栏图标里点「用量图表」没反应 | 先用浏览器开 `http://127.0.0.1:8787/chart`。浏览器也打不开，就是服务的问题，看 `curl -i http://127.0.0.1:8787/data.json`；浏览器能开而图标里不行，是 SwiftBar 这边的问题。用 `127.0.0.1` 以外的地址访问返回 403 是正常的 |
+| 图表页是空的，或者左键点闪电图标没弹出图表页 | 先用浏览器开 `http://127.0.0.1:8787/chart`。浏览器也打不开，就是服务的问题，看 `curl -i http://127.0.0.1:8787/data.json`；浏览器能开而图标里不行，是 SwiftBar 这边的问题，跑一下 `.venv/bin/python -B menubar.py`，看第一行里有没有 `webview=true`。用 `127.0.0.1` 以外的地址访问返回 403 是正常的 |
+| 左键点闪电图标出来的是菜单，不是图表 | 左键执行标题行的动作是 SwiftBar 2.1.1 的行为，版本更老的话不一定有。升级 SwiftBar，或者用右键菜单里的“打开完整面板” |
 | 近 7 天合计突然少一截 | 可能是 Codex 或 Claude Code 那部分变成了 0。分别跑 `codex_daily(7)` 和 `claude_daily(7)` 看结果 |
 | 改完代码还是老样子 | 改的如果是 `server.py`，两个进程都要重启 |
 | 改名或移动目录后服务起不来 | plist 里写的是绝对路径，不会自己跟着变。改完 plist 要注销再重新登记，见上面的命令 |
@@ -439,6 +483,8 @@ coding-usage-card/
 - **依赖 Codex 的内部格式。** `token_usage_record` 如果在升级后改了名字，Codex 这部分会悄悄变成 0，不会报错。
 - **同样依赖 Claude Code 的内部格式。** 命令行版的 `message.usage` 字段、桌面版清单的字段名和 `surface` 的取值，升级后如果变了，Claude Code 这部分会悄悄变小或变成 0，不会报错。Claude 桌面版 2026-10-06 起，Pro 和 Max 套餐的新 Cowork 任务跑在云端，不落本地文件，本来就统计不到。留在本地的 Cowork 会话有清单也不算，这里只认 `surface` 是 `code` 的。
 - **面板没有鉴权。** 监听 `0.0.0.0:8787`，同一个网络里能连到这个端口的人都能看到面板。图表页、`/data.json` 和 `/static/` 是例外，只应答本机。
+- **模型按记录里的名字原样显示。** 只有大小写不同的会并成一个；同一个模型的不同写法（比如 Claude Code 的 `claude-sonnet-5[1m]` 和 `claude-sonnet-5-5`）算两个。没有模型名的记在 `(未知)` 下，用量为 0 的不显示。
+- **图表页的版面是按 1280×760 排的。** 浮层大小写在 `menubar.py` 的 `CHART` 里，屏幕比这小的话右边的排行要滚动才看得全。
 - **静态说明页里的内网地址会过期。** `.zcode-site/stage/index.html` 写死了一个内网 IP，而本机的 IP 会变，2026-11-26 已经和页面上的不一样。
 - **有几样不该提交到 git。** `.env` 是应用密钥；`logs/` 里有查看者的 open_id 和长连接地址参数；`.venv/` 是整个虚拟环境。
 
@@ -455,3 +501,4 @@ coding-usage-card/
 | 2026-11-26 | 新增菜单栏图标 `menubar.py`，配合 SwiftBar 常驻今日 tokens，点开看明细 |
 | 2026-11-27 | 近 7 天合计并入 Claude Code 用量，命令行版和桌面版的 Code 模式都算；抽出 `window_start()` 等公共函数，Codex 的读法不变 |
 | 2026-11-27 | 新增图表页 `chart.html`：每天乘以工具的柱状图、token 构成和明细表，用 Apache ECharts 画。三个工具的用量拆成四类 token，由 `usage_daily()` 采近 30 天，图表页和菜单栏图标共用。菜单栏图标里加一行“用量图表”把它弹出 |
+| 2026-11-27 | 用量按模型拆开：每条用量带上模型名，`usage_daily()` 多出 `models`。图表页改成以模型为主——每天乘以模型的柱状图、模型排行，去掉和它重复的数字卡、构成图和明细表。菜单栏图标改成左键直接弹出图表页，右键菜单只留图表里没有的内容。测试放进仓库 `tests/test_usage.py` |

@@ -142,19 +142,20 @@ def local_day(iso_utc: str) -> int:
 
 
 def summarize(items, first_day, split=False) -> dict:
-    """把 [(天序号, 非缓存输入, 缓存读, 缓存写, 输出)] 汇总成 {日期: [...]}
+    """按天汇总用量 {日期: [...]}
 
-    窗口外的天不算。每项默认是 [请求次数, token 合计]，与 model_usage 的
-    computed_total_tokens 同口径（输入含缓存读写 + 输出）；split 为真时是
-    [请求次数, 非缓存输入, 缓存读, 缓存写, 输出]。
+    用量是一条条的 (天序号, 模型, 调用数, 非缓存输入, 缓存读, 缓存写, 输出)，
+    模型这里不用。窗口外的天不算。每项默认是 [调用数, token 合计]，与 model_usage
+    的 computed_total_tokens 同口径（输入含缓存读写 + 输出）；split 为真时是
+    [调用数, 非缓存输入, 缓存读, 缓存写, 输出]。
     """
     stats: dict[str, list] = {}
-    for day_no, *usage in items:
+    for day_no, _model, calls, *usage in items:
         if day_no < first_day:
             continue
         day = time.strftime("%Y-%m-%d", time.gmtime(day_no * 86400))
         row = stats.setdefault(day, [0] * (5 if split else 2))
-        row[0] += 1
+        row[0] += calls
         if split:
             for i, tokens in enumerate(usage, 1):
                 row[i] += tokens
@@ -163,48 +164,62 @@ def summarize(items, first_day, split=False) -> dict:
     return stats
 
 
-def zcode_daily(days: int, now=None, split=False) -> dict:
-    """ZCode 近 N 天各日用量 {日期: [...]}，每项的含义见 summarize()
+def zcode_items(days: int, now=None) -> list:
+    """ZCode 的用量 [(天序号, 模型, 调用数, 非缓存输入, 缓存读, 缓存写, 输出)]
 
-    取自用量库的 model_usage 表。这张表的 input_tokens 已经把缓存读写算在
-    里面，computed_total_tokens = input_tokens + output_tokens（2026-11-27
-    核对全表 15091 行都成立），所以非缓存输入要把两项缓存减掉。
+    取自用量库的 model_usage 表，按天和模型分组，一条对应表里的若干行。这张表的
+    input_tokens 已经把缓存读写算在里面，computed_total_tokens = input_tokens +
+    output_tokens（2026-11-27 核对全表 15091 行都成立），所以非缓存输入要把
+    两项缓存减掉。模型名取 model_id 的最后一段：库里有几条老记录把它存成了
+    "提供方/模型" 的样子。
     """
     first_day, _ = window_start(days, now)
     since = time.strftime("%Y-%m-%d", time.gmtime(first_day * 86400))
-    parts = ("input_tokens - cache_read_input_tokens - cache_creation_input_tokens",
-             "cache_read_input_tokens", "cache_creation_input_tokens", "output_tokens")
-    cols = [f"SUM({c})" for c in parts] if split else ["SUM(computed_total_tokens)"]
     rows = q_all(
-        f"SELECT date(started_at/1000 + {TZ}, 'unixepoch') AS d, COUNT(*), "
-        f"{', '.join(cols)} FROM model_usage WHERE d >= ? GROUP BY d ORDER BY d",
-        (since,))
-    return {d: [reqs] + [v or 0 for v in totals] for d, reqs, *totals in rows}
+        f"SELECT date(started_at/1000 + {TZ}, 'unixepoch') AS d, model_id, COUNT(*), "
+        "SUM(input_tokens - cache_read_input_tokens - cache_creation_input_tokens), "
+        "SUM(cache_read_input_tokens), SUM(cache_creation_input_tokens), SUM(output_tokens) "
+        "FROM model_usage WHERE d >= ? GROUP BY d, model_id ORDER BY d", (since,))
+    return [(calendar.timegm(time.strptime(day, "%Y-%m-%d")) // 86400,
+             (model or "").split("/")[-1].strip(), reqs, *[v or 0 for v in totals])
+            for day, model, reqs, *totals in rows]
+
+
+def zcode_daily(days: int, now=None, split=False) -> dict:
+    """ZCode 近 N 天各日用量 {日期: [...]}，每项的含义见 summarize()"""
+    first_day, _ = window_start(days, now)
+    return summarize(zcode_items(days, now), first_day, split)
 
 
 def codex_items(root: Path, first_day: int, mtime_from: float) -> list:
-    """Codex 的用量 [(天序号, 非缓存输入, 缓存读, 缓存写, 输出)]
+    """Codex 的用量 [(天序号, 模型, 调用数, 非缓存输入, 缓存读, 缓存写, 输出)]
 
-    每次模型请求在会话文件里记一行 token_usage_record。usage.input_tokens 已经
-    把缓存读写算在里面，total_tokens = input_tokens + output_tokens（2026-11-27
-    核对全部 1714 条都成立），所以非缓存输入要把两项缓存减掉，与 model_usage 的
-    computed_total_tokens 同口径。同文件里的 token_count 事件会把同一次请求
-    重复上报，不能用。
+    每次模型请求在会话文件里记一行 token_usage_record，这一行不带模型名，模型
+    记在每一轮开头的 turn_context 行里，所以顺着文件往下读，最近一条 turn_context
+    的模型就是后面用量记录的模型。usage.input_tokens 已经把缓存读写算在里面，
+    total_tokens = input_tokens + output_tokens（2026-11-27 核对全部 1714 条都
+    成立），所以非缓存输入要把两项缓存减掉，与 model_usage 的 computed_total_tokens
+    同口径。同文件里的 token_count 事件会把同一次请求重复上报，不能用。
     """
     items = []
     seen: set = set()  # response_id，同一次请求记了两行也只算一次
     for sub in ("sessions", "archived_sessions"):
         for path in (root / sub).rglob("*.jsonl"):
+            model = ""
             try:
                 if path.stat().st_mtime < mtime_from:
                     continue
                 with path.open("rb") as fh:
                     for line in fh:
-                        if b'"token_usage_record"' not in line:
+                        if (b'"token_usage_record"' not in line
+                                and b'"turn_context"' not in line):
                             continue
                         try:
                             rec = json.loads(line)
                         except ValueError:  # 末行可能正在写入
+                            continue
+                        if rec.get("type") == "turn_context":
+                            model = (rec.get("payload") or {}).get("model") or model
                             continue
                         if rec.get("type") != "token_usage_record":
                             continue
@@ -218,29 +233,32 @@ def codex_items(root: Path, first_day: int, mtime_from: float) -> list:
                         usage = payload["usage"]
                         read = usage.get("cached_input_tokens") or 0
                         write = usage.get("cache_write_input_tokens") or 0
-                        items.append((day_no, (usage.get("input_tokens") or 0) - read - write,
+                        items.append((day_no, model, 1,
+                                      (usage.get("input_tokens") or 0) - read - write,
                                       read, write, usage.get("output_tokens") or 0))
             except (OSError, ValueError, KeyError, TypeError):
                 continue
     return items
 
 
-def codex_daily(days: int, root: Path = CODEX, now=None, split=False) -> dict:
+def codex_daily(days: int, root: Path = None, now=None, split=False) -> dict:
     """Codex 近 N 天各日用量 {日期: [...]}，每项的含义见 summarize()"""
+    root = CODEX if root is None else root  # 调用时才取，测试里换掉目录才管用
     first_day, mtime_from = window_start(days, now)
     return summarize(codex_items(root, first_day, mtime_from), first_day, split)
 
 
 def claude_cli_items(root: Path, first_day: int, mtime_from: float) -> list:
-    """Claude Code 命令行版的用量 [(天序号, 非缓存输入, 缓存读, 缓存写, 输出)]
+    """Claude Code 命令行版的用量 [(天序号, 模型, 调用数, 非缓存输入, 缓存读, 缓存写, 输出)]
 
-    每次请求在会话文件里写一到多行 type=assistant 的记录（输出了几个内容块就写几行），
-    所以按 message.id 全局去重，各行用量不一致时取总量最大的那行；不去重会虚高三倍多。
+    模型取 message.model。每次请求在会话文件里写一到多行 type=assistant 的记录
+    （输出了几个内容块就写几行），所以按 message.id 全局去重，各行用量不一致时取
+    总量最大的那行；不去重会虚高三倍多。
     usage 是 Anthropic 的口径，input_tokens 不含缓存，四项直接相加就是总量，与
     model_usage 的 computed_total_tokens 同口径。用量为 0 的是出错请求，不算。
     子代理（isSidechain）的请求也是真实用量，一并计入。
     """
-    best: dict = {}  # message.id -> (天序号, 四类用量)，同一次请求写了多行时取总量最大的
+    best: dict = {}  # message.id -> 一条用量，同一次请求写了多行时取总量最大的那行
     items = []
     for path in root.rglob("*.jsonl"):
         try:
@@ -269,25 +287,26 @@ def claude_cli_items(root: Path, first_day: int, mtime_from: float) -> list:
                     if day_no < first_day:
                         continue
                     rid = message.get("id")
-                    if rid and sum(best.get(rid, (0, 0, 0, 0, 0))[1:]) >= sum(usage):
+                    item = (day_no, message.get("model") or "", 1, *usage)
+                    if rid and sum(best.get(rid, (0, "", 0, 0, 0, 0, 0))[3:]) >= sum(usage):
                         continue  # 同一次请求的另一行
                     if rid:
-                        best[rid] = (day_no, *usage)
+                        best[rid] = item
                     else:
-                        items.append((day_no, *usage))
+                        items.append(item)
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
     return items + list(best.values())
 
 
 def claude_desktop_items(ledgers, first_day: int, mtime_from: float) -> list:
-    """Claude 桌面版本地代理模式里 Code 会话的用量 [(天序号, 非缓存输入, 缓存读, 缓存写, 输出)]
+    """Claude 桌面版本地代理模式里 Code 会话的用量 [(天序号, 模型, 调用数, 非缓存输入, 缓存读, 缓存写, 输出)]
 
     桌面版不往 ~/.claude/projects 写，而是每天写一份用量清单
     （usage-ledger/<日期>.ndjson），一行一步操作，这一步用到的调用按模型列在
-    models 里，这里把每个模型条目算作一次调用。清单里还混着 Cowork 会话
-    （surface=cowork），那不算 Claude Code。缓存写的 5 分钟、1 小时明细是
-    cacheWriteTokens 的细分，不能再加一遍。
+    models 里，模型名就是键，这里把每个模型条目算作一次调用。清单里还混着
+    Cowork 会话（surface=cowork），那不算 Claude Code。缓存写的 5 分钟、1 小时
+    明细是 cacheWriteTokens 的细分，不能再加一遍。
     """
     items = []
     for ledger in ledgers:
@@ -308,19 +327,19 @@ def claude_desktop_items(ledgers, first_day: int, mtime_from: float) -> list:
                         day_no = day_number(rec["ts"] / 1000)
                         if day_no < first_day:
                             continue
-                        for raw in (rec.get("models") or {}).values():
+                        for model, raw in (rec.get("models") or {}).items():
                             usage = (raw.get("inputTokens") or 0,
                                      raw.get("cacheReadTokens") or 0,
                                      raw.get("cacheWriteTokens") or 0,
                                      raw.get("outputTokens") or 0)
                             if sum(usage):
-                                items.append((day_no, *usage))
+                                items.append((day_no, model, 1, *usage))
             except (OSError, ValueError, KeyError, TypeError, AttributeError):
                 continue
     return items
 
 
-def claude_daily(days: int, root: Path = CLAUDE, ledgers=None, now=None, split=False) -> dict:
+def claude_daily(days: int, root: Path = None, ledgers=None, now=None, split=False) -> dict:
     """Claude Code 近 N 天各日用量 {日期: [...]}，每项的含义见 summarize()
 
     命令行版和桌面版的 Code 模式各记各的，两处记录的是不同的调用，直接相加。
@@ -328,6 +347,7 @@ def claude_daily(days: int, root: Path = CLAUDE, ledgers=None, now=None, split=F
     computed_total_tokens 同口径。时间戳是 UTC，这里按 UTC+8 归天，
     窗口与 collect() 里的 SQL 一致。具体怎么读见上面两个函数。
     """
+    root = CLAUDE if root is None else root  # 调用时才取，测试里换掉目录才管用
     first_day, mtime_from = window_start(days, now)
     items = claude_cli_items(root, first_day, mtime_from)
     items += claude_desktop_items(ledgers or CLAUDE_LEDGERS, first_day, mtime_from)
@@ -381,24 +401,57 @@ def get_data():
     return _cache["data"]
 
 
+def group_by_model(by_tool: dict, first_day: int) -> dict:
+    """各工具的用量合成 {模型: {工具: {日期: [...]}}}，每项的含义见 summarize()
+
+    模型名不分大小写归到一起，写法取先出现的那个；没有模型名的记在“(未知)”下。
+    """
+    stats: dict = {}  # 小写模型名 -> {工具: {日期: [...]}}
+    names: dict = {}
+    for tool, items in by_tool.items():
+        for day_no, model, calls, *usage in items:
+            if day_no < first_day:
+                continue
+            shown = model.strip() or "(未知)"
+            names.setdefault(shown.lower(), shown)
+            day = time.strftime("%Y-%m-%d", time.gmtime(day_no * 86400))
+            row = stats.setdefault(shown.lower(), {}).setdefault(tool, {}).setdefault(day, [0] * 5)
+            row[0] += calls
+            for i, tokens in enumerate(usage, 1):
+                row[i] += tokens
+    return {names[key]: table for key, table in stats.items()}
+
+
+def usage_by_tool(days, now=None) -> dict:
+    """三个工具近 N 天的用量 {工具: [一条条用量]}，工具按固定顺序"""
+    first_day, mtime_from = window_start(days, now)
+    return {
+        "ZCode": zcode_items(days, now),
+        "Codex": codex_items(CODEX, first_day, mtime_from),
+        "Claude Code": (claude_cli_items(CLAUDE, first_day, mtime_from)
+                        + claude_desktop_items(CLAUDE_LEDGERS, first_day, mtime_from)),
+    }
+
+
 def collect_usage(days, now=None) -> dict:
     """近 N 天各工具各日的用量，不缓存
 
     {"days": [日期, …], "tools": [工具, …],
-     "usage": {工具: {日期: [请求次数, 非缓存输入, 缓存读, 缓存写, 输出]}}}
-    日期升序、工具按固定顺序；某工具某天没有用量时不出现在 usage 里，调用方按 0 算。
-    token 是完整口径（输入含缓存读写 + 输出），三个工具相加与签名卡一致。
+     "usage": {工具: {日期: [调用数, 非缓存输入, 缓存读, 缓存写, 输出]}},
+     "models": {模型: {工具: {日期: [调用数, 非缓存输入, 缓存读, 缓存写, 输出]}}}}
+    日期升序、工具按固定顺序；没有用量的日子和组合不出现在里面，调用方按 0 算。
+    token 是完整口径（输入含缓存读写 + 输出），三个工具相加与签名卡一致，
+    按模型的数字把各工具加起来也是同一个合计。
     """
     first_day, _ = window_start(days, now)
+    by_tool = usage_by_tool(days, now)
     return {
         "days": [time.strftime("%Y-%m-%d", time.gmtime(n * 86400))
                  for n in range(first_day, first_day + days)],
-        "tools": ["ZCode", "Codex", "Claude Code"],
-        "usage": {
-            "ZCode": zcode_daily(days, now, split=True),
-            "Codex": codex_daily(days, now=now, split=True),
-            "Claude Code": claude_daily(days, now=now, split=True),
-        },
+        "tools": list(by_tool),
+        "usage": {tool: summarize(items, first_day, split=True)
+                  for tool, items in by_tool.items()},
+        "models": group_by_model(by_tool, first_day),
     }
 
 

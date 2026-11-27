@@ -2,3 +2,4 @@
 .env
 logs
 .zcode-site
+__pycache__
