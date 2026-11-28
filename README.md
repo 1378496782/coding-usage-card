@@ -18,7 +18,28 @@ Last 7 days: 1.92B tokens · code +24,473/-6,506 lines
 
 2026-11-28 之前还有一个对局域网开放的网页面板，内容都并进图表页了，面板去掉了。
 
+> **English**: A macOS menu-bar icon and a one-screen chart of how many tokens you use in ZCode, Codex and Claude Code, broken down by model, plus an optional Feishu (Lark) signature card with your 7-day total. Everything is computed from local files; nothing leaves your Mac except that one line of text. Install with `bash install.sh`.
+
 文中的图是 Mermaid，GitHub、GitLab、Obsidian 能直接显示，VS Code 需要装 Mermaid 预览插件。
+
+## 安装
+
+要求 macOS 和 Python 3.9 以上。菜单栏图标另需 SwiftBar，签名卡另需一个飞书企业自建应用，这两样都是可选的。
+
+```bash
+git clone <仓库地址> && cd coding-usage-card
+bash install.sh            # 菜单栏图标 + 图表页，一路回车即可
+bash install.sh --feishu   # 连飞书签名卡一起
+```
+
+`install.sh` 做这几件事：建虚拟环境；把插件脚本放进 SwiftBar 的插件目录（目录从 SwiftBar 的设置里读）；把图表服务登记到 launchd；选了 `--feishu` 的，再装飞书 SDK、生成 `.env`、登记签名卡服务。最后它会自己检查图表页通不通。
+
+- 服务名按用户名生成：`com.<用户名>.coding-usage-card.server` 和 `.feishu`，配置文件在 `~/Library/LaunchAgents/`。
+- 重复运行是安全的，等于按仓库当前的内容把插件脚本和服务配置更新一遍。
+- 卸载用 `bash install.sh --uninstall`。它只卸自己装的东西，`.venv`、`.env`、`logs` 和仓库不动。
+- 不想被提问加 `--yes`；不想让它自动探测目录，用 `--dir` 和 `--plugin-dir` 指定。
+
+签名卡那一步，除了凭证还要去飞书开放平台做两件事：开通「链接预览」事件，并让签名里的链接命中应用的预览规则。见「签名卡那一行是怎么出来的」。
 
 ## 整体架构
 
@@ -107,7 +128,7 @@ sequenceDiagram
 
 - **出错时**：`get_data()` 抛异常，标题换成 `Usage service unavailable (异常类型)`，回调照常返回，飞书那边不会等到超时。
 - **时间要求**：代码注释里按“飞书要求 3 秒内返回”设计。缓存没过期时回调只读内存；过期后的第一次回调要现场采集，2026-11-27 实测 `collect()` 约 1 秒，其中读 Codex 文件 0.14 秒、读 Claude Code 记录 0.08 秒。仓库很多或 git 卡顿时有超过的可能。
-- **回调不看网址**：代码不检查事件里的 URL，任何链接都会得到同样的标题。签名里写哪个域名，取决于飞书开放平台上给应用配的链接预览规则，那部分配置不在本仓库里。目前日志里出现的地址是 `glm-usage.aminer.cn`，它本身不承载本项目的页面，直接访问会被 301 到 AMiner 首页（2026-11-26 实测）。
+- **回调不看网址**：代码不检查事件里的 URL，任何链接都会得到同样的标题。签名里写哪个域名，取决于飞书开放平台上给应用配的链接预览规则，那部分配置不在本仓库里。
 
 ## 数据从哪来，怎么算
 
@@ -323,44 +344,41 @@ u["models"]["GLM-5.4"]["ZCode"]["2026-11-26"]  # 同一种结构，多一层工�
 
 图标上的“今日”是三个工具的合计。
 
-安装：
-
-1. `brew install --cask swiftbar`，打开一次，选一个插件目录。
-2. 在插件目录里放一个 `ai-usage.20m.sh`，文件名里的 `20m` 是刷新间隔，内容三行：
+用 `bash install.sh` 装，见「安装」。它做的事是：确认装了 SwiftBar（没有的话可以用 Homebrew 装），把下面这个三行的脚本放进 SwiftBar 的插件目录。文件名里的 `20m` 是刷新间隔。
 
    ```bash
    #!/bin/bash
-   DIR="$HOME/Projects/coding-usage-card"
+   DIR="<仓库目录>"
    exec "$DIR/.venv/bin/python" -B "$DIR/menubar.py"
    ```
 
-3. `open "swiftbar://refreshallplugins"`。在 SwiftBar 的设置里勾上 Launch at Login，否则重启后图标不会自己出现。
+装好后在 SwiftBar 的设置里勾上 Launch at Login，否则重启后图标不会自己出现。
 
 直接运行 `.venv/bin/python -B menubar.py` 可以预览给 SwiftBar 的内容：第一行是图标，`---` 之后是右键菜单。
 
 ## 运行与维护
 
-运行环境是 macOS，Python 3.9 的虚拟环境，第三方依赖只有飞书 SDK `lark-oapi`。
+运行环境是 macOS，Python 3.9 以上。图表页和菜单栏图标只用标准库；唯一的第三方依赖是飞书 SDK `lark-oapi`，只有签名卡用到。
 
 | 服务 | 入口 | 作用 | 日志 |
 |---|---|---|---|
-| `com.zhangfuwei.glm-usage-server` | `server.py` | 图表页的页面和数据，只监听 `127.0.0.1:8787` | `logs/server.log` |
-| `com.zhangfuwei.glm-feishu-preview` | `feishu_link_preview.py` | 飞书链接预览回调 | `logs/preview.log` |
+| `com.<用户名>.coding-usage-card.server` | `server.py` | 图表页的页面和数据，只监听 `127.0.0.1:8787` | `logs/server.log` |
+| `com.<用户名>.coding-usage-card.feishu` | `feishu_link_preview.py` | 飞书链接预览回调，选装 | `logs/preview.log` |
 
-两个服务都由 launchd 管理，plist 在 `~/Library/LaunchAgents/`。都设了 `RunAtLoad` 和 `KeepAlive`，登录即启动，进程退出会被自动拉起。
-
-服务名里的 `glm-` 是沿用下来的旧名。目录在 2026-11-26 改成了 `coding-usage-card`，而改服务名等于换一个服务，所以名字没动。
+两个服务都由 launchd 管理，plist 在 `~/Library/LaunchAgents/`，是 `install.sh` 生成的。都设了 `RunAtLoad` 和 `KeepAlive`，登录即启动，进程退出会被自动拉起。
 
 常用命令：
 
 ```bash
 cd ~/Projects/coding-usage-card
+LABEL=com.$(whoami).coding-usage-card   # 服务名的前缀
+
 
 # 图表服务通不通（访问 / 会 302 转到 /chart）
 curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:8787/chart
 
 # 两个服务在不在运行（前面有 PID 就是在运行）
-launchctl list | grep com.zhangfuwei.glm
+launchctl list | grep coding-usage-card
 
 # 本地试跑：近 7 天合计
 .venv/bin/python -B -c "import server; print(server.get_data()['week'])"
@@ -391,49 +409,37 @@ launchctl list | grep com.zhangfuwei.glm
 .venv/bin/python -B -c "import server; print('\n'.join(server.find_repos()))"
 
 # 改完代码必须重启才生效，两个进程都要
-launchctl kickstart -k gui/$(id -u)/com.zhangfuwei.glm-usage-server
-launchctl kickstart -k gui/$(id -u)/com.zhangfuwei.glm-feishu-preview
-
-# 改了 plist 本身（路径、日志位置）时要重新登记，kickstart 不会重读 plist
-# 注销后紧接着登记，可能因为旧的还没拆干净而报 Input/output error，隔一两秒重试即可
-launchctl bootout gui/$(id -u)/com.zhangfuwei.glm-usage-server && sleep 2 && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.zhangfuwei.glm-usage-server.plist
-launchctl bootout gui/$(id -u)/com.zhangfuwei.glm-feishu-preview && sleep 2 && launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.zhangfuwei.glm-feishu-preview.plist
+launchctl kickstart -k gui/$(id -u)/$LABEL.server
+launchctl kickstart -k gui/$(id -u)/$LABEL.feishu
 
 # 看日志
 tail -n 20 logs/preview.log
 ```
 
-第二条试跑命令会先打一条 LibreSSL 的警告，来自飞书 SDK，不影响结果。`-B` 是为了不往目录里写 `__pycache__`。
+第三条试跑命令会先打一条 LibreSSL 的警告，来自飞书 SDK，不影响结果。`-B` 是为了不往目录里写 `__pycache__`。
 
-从零部署：
-
-1. 代码放到 `~/Projects/coding-usage-card`。
-2. 建环境：`python3 -m venv .venv && .venv/bin/pip install lark-oapi==1.7.5`。
-3. 写 `.env`，两行：`LARK_APP_ID=…` 和 `LARK_APP_SECRET=…`。
-4. 在飞书开放平台给应用开通链接预览，让签名里的链接命中应用的预览规则。这一步在开放平台后台完成，不在仓库里。
-5. 把两个 plist 放进 `~/Library/LaunchAgents/`，执行 `launchctl bootstrap gui/$(id -u) <plist 路径>`。
-6. 把链接写进飞书签名，打开自己的资料卡验证。
+换了目录，或者想加上、去掉签名卡，重新运行 `bash install.sh`，它会注销旧的再登记新的。
 
 <details>
 <summary>展开一个 plist 示例</summary>
 
-另一个只有 `Label`、脚本路径和日志路径不同。
+`install.sh` 给图表服务生成的是这样一份，路径和用户名换成你自己的。签名卡那份只有 `Label`、脚本和日志文件不同。
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>com.zhangfuwei.glm-usage-server</string>
+  <key>Label</key><string>com.you.coding-usage-card.server</string>
   <key>ProgramArguments</key>
   <array>
-    <string>/Users/zhangfuwei/Projects/coding-usage-card/.venv/bin/python</string>
-    <string>/Users/zhangfuwei/Projects/coding-usage-card/server.py</string>
+    <string>/Users/you/Projects/coding-usage-card/.venv/bin/python</string>
+    <string>/Users/you/Projects/coding-usage-card/server.py</string>
   </array>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>/Users/zhangfuwei/Projects/coding-usage-card/logs/server.log</string>
-  <key>StandardErrorPath</key><string>/Users/zhangfuwei/Projects/coding-usage-card/logs/server.log</string>
+  <key>StandardOutPath</key><string>/Users/you/Projects/coding-usage-card/logs/server.log</string>
+  <key>StandardErrorPath</key><string>/Users/you/Projects/coding-usage-card/logs/server.log</string>
 </dict>
 </plist>
 ```
@@ -452,22 +458,18 @@ coding-usage-card/
 │   └── echarts.min.js       # Apache ECharts 6.1.0，画图用的开源库，不联网取
 ├── tests/
 │   └── test_usage.py        # 回归测试，用现造的临时数据，不读本机真实的用量
+├── install.sh               # 一键安装：建环境、生成插件脚本和 launchd 配置
+├── requirements.txt         # 飞书 SDK，只有签名卡用到
+├── .env.example             # .env 的样例，两项凭证
 ├── README.md
-├── .env                     # 飞书应用凭证，只放本机
+├── .env                     # 飞书应用凭证，只放本机，不进 git
 ├── .gitignore
 ├── .venv/                   # Python 3.9 虚拟环境
 ├── logs/
 │   ├── server.log
 │   └── preview.log          # 长连接日志，以及每次回调的查看者和返回的标题
-├── .cache/                  # 代码增删行数的缓存，半小时重算一次
-└── .zcode-site/             # 静态说明页的部署包，不在数据链路上
-    └── stage/
-        ├── index.html
-        ├── start.sh
-        └── static-server.mjs
+└── .cache/                  # 代码增删行数的缓存，半小时重算一次
 ```
-
-`.zcode-site.json` 是那份静态说明页在 ZCode Sites 上的站点信息。
 
 ## 排查
 
@@ -493,7 +495,6 @@ coding-usage-card/
 - **服务只听本机，没有鉴权。** 端口 8787 只绑定 `127.0.0.1`，别的机器连不上。以后要是改回对外监听，得先加上鉴权。
 - **模型按记录里的名字原样显示。** 只有大小写不同的会并成一个；同一个模型的不同写法（比如 Claude Code 的 `claude-sonnet-5[1m]` 和 `claude-sonnet-5-5`）算两个。没有模型名的记在 `(未知)` 下，用量为 0 的不显示。
 - **浮层大小是写死的。** `menubar.py` 的 `CHART` 里设的是 1280×792，其中网页占 1280×760，没有按屏幕大小自适应。
-- **静态说明页里的面板地址失效了。** `.zcode-site/stage/index.html` 里写着让同事在公司内网打开网页面板。面板 2026-11-28 去掉了，服务也只听本机，那一页还没改。
 - **有几样不该提交到 git。** `.env` 是应用密钥；`logs/` 里有查看者的 open_id 和长连接地址参数；`.venv/` 是整个虚拟环境。
 
 ## 演进
@@ -512,3 +513,4 @@ coding-usage-card/
 | 2026-11-27 | 用量按模型拆开：每条用量带上模型名，`usage_daily()` 多出 `models`。图表页改成以模型为主——每天乘以模型的柱状图、模型排行，去掉和它重复的数字卡、构成图和明细表。菜单栏图标改成左键直接弹出图表页，右键菜单只留图表里没有的内容。测试放进仓库 `tests/test_usage.py` |
 | 2026-11-28 | 图表页加“今日”一栏：合计、调用次数、和前几天日均的对比、按工具和四类 token 的比例条、今天的模型。页面改成铺满浮层、不出滚动条。`/data.json` 带页面版本号，页面发现版本变了自动重新加载 |
 | 2026-11-28 | 去掉网页面板，`/` 转到图表页，服务改成只监听 `127.0.0.1`。图标脚本只算它要用的数：今日数只取最近两天，代码行数缓存半小时；插件改名为 `ai-usage.20m.sh`，每 20 分钟刷新。图表页去掉页面标题 |
+| 2026-11-28 | 新增 `install.sh`：建环境、生成 SwiftBar 插件脚本和 launchd 配置，签名卡可选；服务名改成按用户名生成。README 去掉作者机器上的路径和内网域名，加英文简介 |

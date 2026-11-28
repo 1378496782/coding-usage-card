@@ -1,0 +1,2 @@
+# 只有签名卡（feishu_link_preview.py）用到，装法见 install.sh 的 --feishu
+lark-oapi>=1.7
