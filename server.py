@@ -58,10 +58,6 @@ def q_all(sql: str, params=()):
         return con.execute(sql, params).fetchall()
 
 
-def q_one(sql: str, params=()):
-    return q_all(sql, params)[0]
-
-
 def find_repos(groups=None) -> list:
     """要统计的仓库主目录，已去重
 
@@ -393,11 +389,6 @@ def claude_daily(days: int, root: Path = None, ledgers=None, now=None, split=Fal
 
 
 def collect():
-    today = q_one(
-        "SELECT COUNT(*), COALESCE(SUM(computed_total_tokens), 0) "
-        "FROM model_usage "
-        "WHERE date(started_at/1000 + 28800, 'unixepoch') = date('now', '+8 hours')"
-    )
     rows = q_all(
         f"SELECT date(started_at/1000 + {TZ}, 'unixepoch') AS d, "
         "COUNT(*), ROUND(SUM(computed_total_tokens)/1000000.0, 1) "
@@ -417,15 +408,13 @@ def collect():
         "add": sum(x["add"] for x in days),
         "del": sum(x["del"] for x in days),
     }
-    # 近 7 天合计把 Codex 和 Claude Code 算进来；今日和每日明细只有 ZCode
+    # 近 7 天合计把 Codex 和 Claude Code 算进来；每日明细的 tokens 只有 ZCode
     for part in (codex_daily(7), claude_daily(7)):
         for reqs, total in part.values():
             week["reqs"] += reqs
             week["total_m"] += total / 1e6
     week["total_m"] = round(week["total_m"], 1)
     return {
-        "today_reqs": today[0],
-        "today_total_m": round(today[1] / 1e6, 1),
         "days": days,
         "week": week,
         "updated": time.strftime("%Y-%m-%d %H:%M:%S"),

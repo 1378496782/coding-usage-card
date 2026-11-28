@@ -139,7 +139,6 @@ flowchart TD
     Start --> QC["📁 扫 Codex 会话文件"]
     Start --> QA["📁 读 Claude Code 记录"]
 
-    QZ -->|"今天"| Today["今日调用次数、今日 tokens<br/>只有 ZCode"]
     QZ -->|"今天和前 6 天，按天"| Days["每日明细 days<br/>tokens 和调用次数：<br/>只有 ZCode"]
     QG -->|"近 7×24 小时，按天"| GitStat["每天的提交数<br/>新增行、删除行"]
     GitStat -->|"并入对应日期"| Days
@@ -148,7 +147,6 @@ flowchart TD
     QC -->|"今天和前 6 天<br/>只有合计，不分天"| Week
     QA -->|"今天和前 6 天<br/>只有合计，不分天"| Week
 
-    Today --> Out(["写进缓存，保留 60 秒"])
     Days --> Out
     Week --> Out
 
@@ -156,19 +154,20 @@ flowchart TD
     classDef result fill:#90EE90,stroke:#333,stroke-width:2px,color:darkgreen
     classDef terminal fill:#87CEEB,stroke:#333,stroke-width:2px,color:darkblue
     class QZ,QG,QC,QA source
-    class Today,Days,GitStat,Week result
+    class Days,GitStat,Week result
     class Start,Out terminal
 ```
 
-`collect()` 从四个地方取数，产出三块结果。每块结果含什么，是这张图最需要记住的地方：
+`collect()` 从四个地方取数，产出两块结果。每块结果含什么，是这张图最需要记住的地方：
 
 | 结果 | 含什么 | 时间窗口 |
 |---|---|---|
-| 今日调用次数、今日 tokens | 只有 ZCode | 北京时间的今天 |
 | 每日明细 `days` | ZCode 的调用次数和 tokens，git 的提交数和增删行 | 今天和前 6 天，按北京时间的自然日 |
 | 近 7 天合计 `week` | 每日明细求和，再加上 Codex 和 Claude Code 的请求次数和 tokens | tokens 同上；git 部分是近 7×24 小时的滚动窗口 |
 
 所以近 7 天合计会比每日明细各行的和大，多出来的就是 Codex 和 Claude Code。它们只进合计，不分天。
+
+“今日”的数不走这里。图表页“今日”那一栏和菜单栏图标上的今日 tokens，是 `collect_usage()` 按天、按工具、按模型采的，三个工具都在里面，见「按模型怎么分」。
 
 各项口径：
 
