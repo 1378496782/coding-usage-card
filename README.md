@@ -20,6 +20,10 @@ Last 7 days: 1.92B tokens · code +24,473/-6,506 lines
 
 > **English**: A macOS menu-bar icon and a one-screen chart of how many tokens you use in ZCode, Codex and Claude Code, broken down by model, plus an optional Feishu (Lark) signature card with your 7-day total. Everything is computed from local files; nothing leaves your Mac except that one line of text. Install with `bash install.sh`.
 
+左键点菜单栏图标，弹出来的就是这张图表页（外观跟随系统，截图是深色）：
+
+![图表页](docs/chart.png)
+
 文中的图是 Mermaid，GitHub、GitLab、Obsidian 能直接显示，VS Code 需要装 Mermaid 预览插件。
 
 ## 安装
@@ -329,7 +333,7 @@ u["models"]["GLM-5.4"]["ZCode"]["2026-11-26"]  # 同一种结构，多一层工�
 
 ## 图表页
 
-`chart.html` 由 `server.py` 这个服务提供，图用开源的 [Apache ECharts](https://echarts.apache.org/) 画，脚本放在 `static/echarts.min.js`，不联网取。数据来自 `/data.json`，内容是 `server.py` 的 `usage_daily()` 采的近 30 天，结构见「按模型怎么分」。
+长什么样就是开头那张截图。`chart.html` 由 `server.py` 这个服务提供，图用开源的 [Apache ECharts](https://echarts.apache.org/) 画，脚本放在 `static/echarts.min.js`，不联网取。数据来自 `/data.json`，内容是 `server.py` 的 `usage_daily()` 采的近 30 天，结构见「按模型怎么分」。
 
 页面铺满它能拿到的那块区域，多大多小都跟着变，不出滚动条：浮层里网页区域是 1280×760，区域变小时图变矮、两个列表各少列几行。
 
@@ -485,6 +489,8 @@ coding-usage-card/
 ├── chart.html               # 图表页，左键点菜单栏图标时显示，看各个模型的用量
 ├── static/
 │   └── echarts.min.js       # Apache ECharts 6.1.0，画图用的开源库，不联网取
+├── docs/
+│   └── chart.png            # 开头那张图表页的截图
 ├── tests/
 │   └── test_usage.py        # 回归测试，用现造的临时数据，不读本机真实的用量
 ├── install.sh               # 一键安装：建环境、生成插件脚本和 launchd 配置
