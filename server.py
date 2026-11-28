@@ -19,7 +19,9 @@ import calendar
 import json
 import sqlite3
 import subprocess
+import threading
 import time
+from email.utils import formatdate, parsedate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -50,7 +52,8 @@ CHART = HERE / "chart.html"
 STATIC = HERE / "static"
 
 _cache = {"ts": 0.0, "data": None}
-_usage_cache = {"ts": 0.0, "data": None}
+_usage_cache = {"ts": 0.0, "data": None, "refreshing": False}
+_usage_lock = threading.Lock()  # 只用来保证后台重算同一时刻只跑一个
 
 
 def q_all(sql: str, params=()):
@@ -485,14 +488,38 @@ def collect_usage(days, now=None) -> dict:
     }
 
 
+def _refresh_usage():
+    """在后台重算一遍用量，写进缓存。失败就留着旧数据，下次有请求来再试。"""
+    with _usage_lock:
+        if _usage_cache["refreshing"]:
+            return
+        _usage_cache["refreshing"] = True
+    try:
+        data = collect_usage(USAGE_DAYS)
+        _usage_cache.update(data=data, ts=time.time())
+    except Exception as e:  # noqa: BLE001
+        print(f"[usage] 后台重算失败: {type(e).__name__}: {e}", flush=True)
+    finally:
+        _usage_cache["refreshing"] = False
+
+
 def usage_daily(now=None) -> dict:
-    """近 USAGE_DAYS 天各工具各日的用量，缓存 CACHE_TTL 秒；给了 now 就不缓存，方便测试"""
+    """近 USAGE_DAYS 天各工具各日的用量，外加两个字段：
+    stale（是不是上一次算出来的旧数）和 computed（算出来的时刻，Unix 时间戳）
+
+    给了 now 就现算、不走缓存，方便测试。不给 now 就读缓存，而读缓存永远不等人：
+    图表页每次打开都要从头加载，重算一遍要大半秒，等的话就是大半秒白屏，所以缓存
+    过了 CACHE_TTL 秒，先把上一次的结果给出去（stale 为真），同时在后台重算，
+    调用方过一两秒再来要就是新的。只有服务刚启动、手里还没有任何缓存时才现算。
+    """
     if now is not None:
         return collect_usage(USAGE_DAYS, now)
-    if time.time() - _usage_cache["ts"] > CACHE_TTL or _usage_cache["data"] is None:
-        _usage_cache["data"] = collect_usage(USAGE_DAYS)
-        _usage_cache["ts"] = time.time()
-    return _usage_cache["data"]
+    if _usage_cache["data"] is None:
+        _usage_cache.update(data=collect_usage(USAGE_DAYS), ts=time.time())  # 只在启动后发生一次，出错就把异常抛给调用方
+    elif time.time() - _usage_cache["ts"] > CACHE_TTL:
+        threading.Thread(target=_refresh_usage, daemon=True).start()
+    return {**_usage_cache["data"], "computed": _usage_cache["ts"],
+            "stale": time.time() - _usage_cache["ts"] > CACHE_TTL}
 
 
 def chart_version() -> str:
@@ -530,13 +557,39 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def send_file(self, target: Path, content_type: str):
+    def send_file(self, target: Path, content_type: str, cache: str):
+        """发一个文件，带上 Last-Modified 和 Cache-Control。
+
+        浏览器下次会带着 If-Modified-Since 来问“变了吗”，没变就回 304、不重发内容。
+        浮层每次打开都要重新加载页面，这样至少画图库不用一遍遍重新下载。
+        """
+        try:
+            st = target.stat()
+        except OSError:
+            self.send_error(404, "not found")
+            return
+        since = self.headers.get("If-Modified-Since")
+        try:
+            since_ts = calendar.timegm(parsedate(since)) if since else None
+        except (TypeError, ValueError):  # 头是坏的就当没问，照常发
+            since_ts = None
+        if since_ts is not None and since_ts >= int(st.st_mtime):
+            self.send_response(304)
+            self.send_header("Cache-Control", cache)
+            self.end_headers()
+            return
         try:
             body = target.read_bytes()
         except OSError:
             self.send_error(404, "not found")
             return
-        self.send_bytes(body, content_type)
+        self.send_response(200)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Last-Modified", formatdate(st.st_mtime, usegmt=True))
+        self.send_header("Cache-Control", cache)
+        self.end_headers()
+        self.wfile.write(body)
 
     def serve_chart(self, path):
         # 服务本来就只监听 127.0.0.1，这里再拦一道：按天按模型的明细只给本机看
@@ -545,15 +598,18 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path == "/data.json":
             try:
-                payload = {**usage_daily(), "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
-                           "chart_version": chart_version()}
+                data = usage_daily()
             except Exception as e:  # noqa: BLE001
                 self.send_error(503, f"data unavailable: {e}")
                 return
+            # updated 是数据算出来的时刻，不是回这个响应的时刻：stale 为真时两者差着一会儿
+            payload = {**data, "updated": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(data["computed"])),
+                       "chart_version": chart_version()}
+            del payload["computed"]
             self.send_bytes(json.dumps(payload).encode("utf-8"),
                             "application/json; charset=utf-8")
         elif path == "/chart":
-            self.send_file(CHART, "text/html; charset=utf-8")
+            self.send_file(CHART, "text/html; charset=utf-8", "no-cache")
         else:
             target = STATIC / path[len("/static/"):]
             if target.parent != STATIC:  # 不许借路径读到 static 之外
@@ -561,7 +617,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             types = {".js": "text/javascript; charset=utf-8",
                      ".css": "text/css; charset=utf-8"}
-            self.send_file(target, types.get(target.suffix, "application/octet-stream"))
+            # 库文件一天之内直接用浏览器里的缓存；换版本时记得同步改 chart.html 里地址后的 ?v=
+            self.send_file(target, types.get(target.suffix, "application/octet-stream"), "max-age=86400")
 
     def log_message(self, *args):  # 静默访问日志
         pass
@@ -570,4 +627,5 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     # 只监听本机：图表页是给菜单栏图标用的，别的机器连不上
     print(f"serving on 127.0.0.1:{PORT}")
+    threading.Thread(target=_refresh_usage, daemon=True).start()  # 先把数据算好，第一次打开图表页就不用等
     ThreadingHTTPServer(("127.0.0.1", PORT), Handler).serve_forever()

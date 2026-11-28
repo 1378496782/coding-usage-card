@@ -393,6 +393,35 @@ class DataTests(FakeDataMixin, unittest.TestCase):
                              {"2026-11-27": [1, 10, 2]})
         self.assertEqual(calls, [7, 7, 30, 7])
 
+    def test_usage_data_is_served_stale_while_refreshing(self):
+        first = server.usage_daily()
+        self.assertFalse(first["stale"])  # 刚启动手里没缓存，只能现算
+        calls = []
+        real = server.collect_usage
+
+        def counting(days, now=None):
+            calls.append(days)
+            return real(days, now)
+
+        with mock.patch.object(server, "collect_usage", side_effect=counting):
+            same = server.usage_daily()
+            self.assertEqual(calls, [])  # 没过期：直接给缓存，不重算
+            self.assertEqual(same["usage"], first["usage"])
+            self.assertFalse(same["stale"])
+            server._usage_cache["ts"] = time.time() - server.CACHE_TTL - 1  # 让它过期
+            started = time.perf_counter()
+            stale = server.usage_daily()
+            self.assertLess(time.perf_counter() - started, 0.2)  # 不等人，旧数立刻给
+            self.assertTrue(stale["stale"])
+            self.assertEqual(stale["usage"], first["usage"])
+            for _ in range(500):  # 等后台线程算完
+                if calls and not server._usage_cache["refreshing"]:
+                    break
+                time.sleep(0.01)
+            self.assertEqual(calls, [server.USAGE_DAYS])
+            fresh = server.usage_daily()
+        self.assertFalse(fresh["stale"])
+
     def test_feishu_title_is_english_and_matches_card(self):
         feishu = import_feishu()
         with mock.patch.object(server, "git_daily", return_value={day(0): [2, 120, 30]}):
@@ -473,6 +502,8 @@ class HttpTests(FakeDataMixin, unittest.TestCase):
         self.assertEqual((len(data["days"]), data["tools"]), (30, ["ZCode", "Codex", "Claude Code"]))
         self.assertIn("updated", data)
         self.assertTrue(data["chart_version"])  # 页面靠它判断 chart.html 变没变
+        self.assertFalse(data["stale"])  # 第一次是现算的，不是旧数
+        self.assertNotIn("computed", data)  # 内部字段，只用来生成 updated
         self.assertEqual(data["models"]["glm-5.4"]["ZCode"][day(1)], [1, 100, 800, 100, 50])
 
     def test_chart_page_and_script(self):
@@ -500,6 +531,32 @@ class HttpTests(FakeDataMixin, unittest.TestCase):
                 status, _, body = self.get(path)
                 self.assertEqual(status, 404)
                 self.assertNotIn(b"PORT = 8787", body)
+
+    def request(self, path, headers=None):
+        """不跟着跳转、不替我们处理 304 的一次原始请求：返回 (状态码, 响应头, 正文)"""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request("GET", path, headers=headers or {})
+            resp = conn.getresponse()
+            return resp.status, dict(resp.getheaders()), resp.read()
+        finally:
+            conn.close()
+
+    def test_static_files_can_live_in_the_browser_cache(self):
+        status, headers, body = self.request("/static/echarts.min.js")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Cache-Control"], "max-age=86400")
+        self.assertIn("GMT", headers["Last-Modified"])
+        # 浮层每次打开都重新加载页面，浏览器带着上次的时间来问，没变就不重发 1.1MB
+        status, again, body = self.request("/static/echarts.min.js",
+                                           {"If-Modified-Since": headers["Last-Modified"]})
+        self.assertEqual((status, body), (304, b""))
+        status, _, body = self.request("/static/echarts.min.js", {"If-Modified-Since": "not a date"})
+        self.assertEqual((status, len(body) > 900_000), (200, True))  # 问得不对就照常发
+        status, headers, _ = self.request("/chart")
+        self.assertEqual((status, headers["Cache-Control"]), (200, "no-cache"))  # 页面本身每次都要确认一下
+        status, _, _ = self.request("/chart", {"If-Modified-Since": headers["Last-Modified"]})
+        self.assertEqual(status, 304)
 
     def test_chart_is_loopback_only(self):
         # 来源地址不是 127.0.0.1 的请求直接构造一个，不用真的从别的地址连进来
