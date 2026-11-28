@@ -27,7 +27,7 @@ Last 7 days: 1.92B tokens · code +24,473/-6,506 lines
 要求 macOS 和 Python 3.9 以上。菜单栏图标另需 SwiftBar，签名卡另需一个飞书企业自建应用，这两样都是可选的。
 
 ```bash
-git clone <仓库地址> && cd coding-usage-card
+git clone https://github.com/1378496782/coding-usage-card.git && cd coding-usage-card
 bash install.sh            # 菜单栏图标 + 图表页，一路回车即可
 bash install.sh --feishu   # 连飞书签名卡一起
 ```
@@ -495,6 +495,7 @@ coding-usage-card/
 ├── requirements.txt         # 飞书 SDK，只有签名卡用到
 ├── .env.example             # .env 的样例，两项凭证
 ├── README.md
+├── LICENSE                  # MIT
 ├── .env                     # 飞书应用凭证，只放本机，不进 git
 ├── .gitignore
 ├── .venv/                   # Python 3.9 虚拟环境
@@ -529,6 +530,15 @@ coding-usage-card/
 - **模型按记录里的名字原样显示。** 只有大小写不同的会并成一个；同一个模型的不同写法（比如 Claude Code 的 `claude-sonnet-5[1m]` 和 `claude-sonnet-5-5`）算两个。没有模型名的记在 `(未知)` 下，用量为 0 的不显示。
 - **浮层大小是写死的。** `menubar.py` 的 `CHART` 里设的是 1280×792，其中网页占 1280×760，没有按屏幕大小自适应。
 - **有几样不该提交到 git。** `.env` 是应用密钥；`logs/` 里有查看者的 open_id 和长连接地址参数；`.venv/` 是整个虚拟环境。
+
+## 参与
+
+发现问题、想加功能，或者读了某个工具的记录格式有变化，都在 GitHub 上开 issue 或提 PR。
+
+- 改完代码跑一下测试：`python3 -B -m unittest discover -s tests -v`。测试用的是现造的临时数据，不需要本机有真实的用量，也不需要飞书 SDK。
+- 三个工具的记录格式是从各自的本地文件里摸索出来的，升级后可能变。变了的话对应那一部分会悄悄变成 0，发现了请开 issue。
+
+许可证是 MIT，见 `LICENSE`。`static/echarts.min.js` 是 Apache ECharts，按 Apache-2.0 使用，没有改动过。
 
 ## 演进
 
