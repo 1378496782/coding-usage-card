@@ -1,0 +1,22 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    # 这个工具只跑在 macOS 上，测试也只在这里跑；三个 Python 版本都过一遍
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      # 测试用的是现造的临时数据，不需要飞书 SDK；那一条会自动跳过
+      - run: python -B -m unittest discover -s tests -v

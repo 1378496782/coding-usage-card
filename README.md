@@ -486,6 +486,7 @@ coding-usage-card/
 ├── .env.example             # .env 的样例，两项凭证
 ├── README.md
 ├── LICENSE                  # MIT
+├── .github/workflows/       # 推送和 PR 时在 macOS 上自动跑测试
 ├── .env                     # 飞书应用凭证，只放本机，不进 git
 ├── .gitignore
 ├── .venv/                   # Python 3.9 虚拟环境
@@ -526,6 +527,7 @@ coding-usage-card/
 发现问题、想加功能，或者读了某个工具的记录格式有变化，都在 GitHub 上开 issue 或提 PR。
 
 - 改完代码跑一下测试：`python3 -B -m unittest discover -s tests -v`。测试用的是现造的临时数据，不需要本机有真实的用量，也不需要飞书 SDK。
+- 每个 PR 和每次推送到 `main`，都会在 macOS 上用 Python 3.9、3.12、3.13 自动跑一遍测试。
 - 三个工具的记录格式是从各自的本地文件里摸索出来的，升级后可能变。变了的话对应那一部分会悄悄变成 0，发现了请开 issue。
 
 许可证是 MIT，见 `LICENSE`。`static/echarts.min.js` 是 Apache ECharts，按 Apache-2.0 使用，没有改动过。
