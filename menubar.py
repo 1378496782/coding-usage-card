@@ -57,23 +57,12 @@ def today_total_m(usage):
     return sum(sum(rows.get(today, ())[1:]) for rows in usage["usage"].values()) / 1e6
 
 
-def code_week():
-    """近 7 天的代码行数 (提交数, 新增, 删除)，窗口和签名卡一样：今天和前 6 个自然日"""
-    first_day, _ = server.window_start(7)
-    since = time.strftime("%Y-%m-%d", time.gmtime(first_day * 86400))
-    commits = add = dele = 0
-    for day, (c, a, d) in server.git_daily(7).items():  # 结果缓存半小时，见 server.git_daily
-        if day >= since:
-            commits, add, dele = commits + c, add + a, dele + d
-    return commits, add, dele
-
-
 def build():
     fmt = server.fmt_tokens
     # 只取最近两天。以前用的是图表页那份 30 天的数据，每次都要读几百个会话文件，
     # 而图标只用得上今天这一格
     total_m = today_total_m(server.collect_usage(USAGE_DAYS))
-    commits, add, dele = code_week()
+    commits, add, dele = server.week_code()  # 和签名卡同一个窗口、同一份缓存
 
     lines = [f":bolt.fill: {fmt(total_m)} | {CHART}", "---",
              f"左键看图表 · 更新于 {time.strftime('%H:%M')} | {DIM}"]

@@ -52,7 +52,7 @@ flowchart TB
     subgraph Mac["本机，两个进程由 launchd 常驻"]
         Preview["⚙️ feishu_link_preview.py<br/>飞书链接预览回调"]
         Panel["⚙️ server.py 的图表服务<br/>只监听 127.0.0.1:8787"]
-        Collect["⚡ server.py 的 collect()<br/>采集数据，缓存 60 秒<br/>两个进程各有一份"]
+        Collect["⚡ server.py 的采集<br/>collect() 给签名卡<br/>collect_usage() 给图表页<br/>各缓存 60 秒"]
     end
 
     subgraph Data["本机数据，全部只读"]
@@ -127,7 +127,7 @@ sequenceDiagram
 几个细节：
 
 - **出错时**：`get_data()` 抛异常，标题换成 `Usage service unavailable (异常类型)`，回调照常返回，飞书那边不会等到超时。
-- **时间要求**：代码注释里按“飞书要求 3 秒内返回”设计。缓存没过期时回调只读内存；过期后的第一次回调要现场采集，2026-11-27 实测 `collect()` 约 1 秒，其中读 Codex 文件 0.14 秒、读 Claude Code 记录 0.08 秒。仓库很多或 git 卡顿时有超过的可能。
+- **时间要求**：代码注释里按“飞书要求 3 秒内返回”设计。缓存没过期时回调只读内存；过期后的第一次回调要现场采集，2026-11-28 实测 `collect()` 约 0.3 秒（代码行数走半小时的缓存）。仓库很多或 git 卡顿时有超过的可能。
 - **回调不看网址**：代码不检查事件里的 URL，任何链接都会得到同样的标题。签名里写哪个域名，取决于飞书开放平台上给应用配的链接预览规则，那部分配置在飞书后台，做法见「自己配一张签名卡」。
 
 ## 自己配一张签名卡
@@ -166,47 +166,37 @@ sequenceDiagram
 
 ## 数据从哪来，怎么算
 
+签名卡只要一个数：近 7 天合计。`collect()` 把三路数据按北京时间的自然日归好，再加起来：
+
 ```mermaid
 flowchart TD
-    Start(["collect() 开始"]) --> QZ["💾 查 ZCode 用量库"]
+    Start(["collect() 开始"]) --> QU["💾📁 读三个工具近 7 天的用量<br/>ZCode 用量库、Codex 会话文件、Claude Code 记录"]
     Start --> QG["🌳 跑 git log"]
-    Start --> QC["📁 扫 Codex 会话文件"]
-    Start --> QA["📁 读 Claude Code 记录"]
 
-    QZ -->|"今天和前 6 天，按天"| Days["每日明细 days<br/>tokens 和调用次数：<br/>只有 ZCode"]
-    QG -->|"近 7×24 小时，按天"| GitStat["每天的提交数<br/>新增行、删除行"]
-    GitStat -->|"并入对应日期"| Days
-    GitStat -->|"求和"| Week["近 7 天合计 week<br/>ZCode + Codex<br/>+ Claude Code"]
-    Days -->|"求和"| Week
-    QC -->|"今天和前 6 天<br/>只有合计，不分天"| Week
-    QA -->|"今天和前 6 天<br/>只有合计，不分天"| Week
-
-    Days --> Out
-    Week --> Out
+    QU -->|"每条用量归到某一天"| Days["每天的调用数和 tokens<br/>三个工具都有"]
+    Days -->|"7 天相加"| Week["近 7 天合计 week<br/>调用数、tokens"]
+    QG -->|"按天统计"| GitStat["每天的提交数<br/>新增行、删除行"]
+    GitStat -->|"只数这 7 天，相加"| Week
+    Week --> Out(["写进缓存，保留 60 秒"])
 
     classDef source fill:#E6E6FA,stroke:#333,stroke-width:2px,color:darkblue
     classDef result fill:#90EE90,stroke:#333,stroke-width:2px,color:darkgreen
     classDef terminal fill:#87CEEB,stroke:#333,stroke-width:2px,color:darkblue
-    class QZ,QG,QC,QA source
+    class QU,QG source
     class Days,GitStat,Week result
     class Start,Out terminal
 ```
 
-`collect()` 从四个地方取数，产出两块结果。每块结果含什么，是这张图最需要记住的地方：
-
 | 结果 | 含什么 | 时间窗口 |
 |---|---|---|
-| 每日明细 `days` | ZCode 的调用次数和 tokens，git 的提交数和增删行 | 今天和前 6 天，按北京时间的自然日 |
-| 近 7 天合计 `week` | 每日明细求和，再加上 Codex 和 Claude Code 的请求次数和 tokens | tokens 同上；git 部分是近 7×24 小时的滚动窗口 |
+| 近 7 天合计 `week` | 三个工具的调用次数和 tokens，加上 git 的提交数和增删行 | 今天和前 6 个自然日，北京时间零点换天 |
 
-所以近 7 天合计会比每日明细各行的和大，多出来的就是 Codex 和 Claude Code。它们只进合计，不分天。
-
-“今日”的数不走这里。图表页“今日”那一栏和菜单栏图标上的今日 tokens，是 `collect_usage()` 按天、按工具、按模型采的，三个工具都在里面，见「按模型怎么分」。
+这套“按天、按工具”的采集和图表页是同一个函数。图表页只是把窗口放宽到 30 天，再多按模型拆一层，见「按模型怎么分」。菜单栏图标上的今日 tokens 也从这里来，只取最近两天。
 
 各项口径：
 
-- **tokens**：三个工具算法一致，都是输入（含缓存命中的部分）加输出。ZCode 取用量库的 `computed_total_tokens` 列，2026-11-26 核对全表 14637 行都等于 `input_tokens + output_tokens`；Codex 取会话文件里的 `usage.total_tokens`；Claude Code 要把非缓存输入、缓存写、缓存读、输出四项相加，见「Claude Code 用量怎么读」。按近 7 天的数据，三者缓存命中的输入都占九成以上，数字的大头是重复读到的上下文，不是新生成的内容。
-- **“近 7 天”**：tokens 按“今天和前 6 个自然日”，北京时间零点换天。git 不同，用的是 `--since "7 days ago"`，即现在往前 168 小时，日期按系统时区标。两者只是大致重合。
+- **tokens**：三个工具算法一致，都是输入（含缓存命中的部分）加输出。ZCode 把用量库的 `input_tokens` 和 `output_tokens` 相加（`computed_total_tokens` 列恒等于这个和，2026-11-26 核对全表 14637 行都成立）；Codex 把会话文件里的 `input_tokens` 和 `output_tokens` 相加（恒等于 `total_tokens`，2026-11-27 核对全部 1714 条都成立）；Claude Code 要把非缓存输入、缓存写、缓存读、输出四项相加，见「Claude Code 用量怎么读」。按近 7 天的数据，三者缓存命中的输入都占九成以上，数字的大头是重复读到的上下文，不是新生成的内容。
+- **“近 7 天”**：按“今天和前 6 个自然日”，北京时间零点换天。git 用 `--since "7 days ago"` 取数，即现在往前 168 小时，日期按系统时区标；取回来之后只数落在这 7 个自然日里的提交。
 - **git 的范围**：找仓库看四处，每处最多看 4 层。四处是 `~/Projects`、Codex 的工作树 `~/.codex/worktrees`、ZCode 的工作树 `~/.zcode/worktrees`、ZCode 的草稿区 `~/.zcode/workspace`。4 层限制的是仓库根目录的位置，仓库找到之后，里面多深的文件提交了都算。工作树的 `.git` 是个文件，提交记录在主仓库里，所以顺着它找到主仓库再统计，主仓库在 `~/Projects` 之外也不会漏。同一仓库有多个工作树只算一次。统计所有分支，不分作者，二进制文件不计行数。
 - **ZCode 用量库**：`~/.zcode/cli/db/db.sqlite` 的 `model_usage` 表，一条记录对应一次模型请求。以只读方式打开；`started_at` 是毫秒时间戳，加 8 小时后取日期。
 - **缓存**：进程内存里的一个字典，保留 60 秒。没有加锁，两个请求同时撞上过期时最多各算一遍，结果一样。
@@ -287,7 +277,7 @@ Claude Code 的用量记在两个地方，读法不同，由 `claude_daily()` �
 
 ## 按模型怎么分
 
-图表页的重点是各个模型用了多少。签名卡不看这一层，它用的还是 `collect()`。
+图表页的重点是各个模型用了多少。签名卡不看这一层，`collect()` 只把三个工具按天的数相加。
 
 `usage_daily()` 采近 30 天，每条用量都带着模型名，再合成两张表：
 
@@ -556,4 +546,5 @@ coding-usage-card/
 | 2026-11-27 | 用量按模型拆开：每条用量带上模型名，`usage_daily()` 多出 `models`。图表页改成以模型为主——每天乘以模型的柱状图、模型排行，去掉和它重复的数字卡、构成图和明细表。菜单栏图标改成左键直接弹出图表页，右键菜单只留图表里没有的内容。测试放进仓库 `tests/test_usage.py` |
 | 2026-11-28 | 图表页加“今日”一栏：合计、调用次数、和前几天日均的对比、按工具和四类 token 的比例条、今天的模型。页面改成铺满浮层、不出滚动条。`/data.json` 带页面版本号，页面发现版本变了自动重新加载 |
 | 2026-11-28 | 去掉网页面板，`/` 转到图表页，服务改成只监听 `127.0.0.1`。图标脚本只算它要用的数：今日数只取最近两天，代码行数缓存半小时；插件改名为 `ai-usage.20m.sh`，每 20 分钟刷新。图表页去掉页面标题 |
+| 2026-11-28 | 签名卡的算法和图表页统一：`collect()` 不再单独写一套只有 ZCode 的按天查询，三个工具都走同一套按天采集再相加；代码行数抽成 `week_code()`，签名卡和图标共用 |
 | 2026-11-28 | 新增 `install.sh`：建环境、生成 SwiftBar 插件脚本和 launchd 配置，签名卡可选；服务名改成按用户名生成。README 去掉作者机器上的路径和内网域名，加英文简介 |

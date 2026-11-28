@@ -158,7 +158,7 @@ def window_start(days: int, now=None) -> tuple:
     """近 N 天的窗口，按 UTC+8 的自然日：返回 (窗口第一天的天序号, 窗口开始的时间戳)
 
     时间戳留了 2 分钟余量，调用方用它跳过窗口开始之前就没再写过的文件。
-    与 collect() 里的 SQL 是同一个窗口。
+    签名卡（collect()）和图表页（collect_usage()）都用它定窗口。
     """
     now = time.time() if now is None else now
     first_day = int((now + TZ) // 86400) - days + 1
@@ -379,7 +379,7 @@ def claude_daily(days: int, root: Path = None, ledgers=None, now=None, split=Fal
     命令行版和桌面版的 Code 模式各记各的，两处记录的是不同的调用，直接相加。
     口径都是输入（含缓存写、缓存读）+ 输出，与 model_usage 的
     computed_total_tokens 同口径。时间戳是 UTC，这里按 UTC+8 归天，
-    窗口与 collect() 里的 SQL 一致。具体怎么读见上面两个函数。
+    窗口和 collect() 一样。具体怎么读见上面两个函数。
     """
     root = CLAUDE if root is None else root  # 调用时才取，测试里换掉目录才管用
     first_day, mtime_from = window_start(days, now)
@@ -388,35 +388,38 @@ def claude_daily(days: int, root: Path = None, ledgers=None, now=None, split=Fal
     return summarize(items, first_day, split)
 
 
+def week_code() -> tuple:
+    """近 7 天（今天和前 6 个自然日，北京时间）的代码行数 (提交数, 新增, 删除)
+
+    git_daily() 取的是近 7×24 小时的滚动窗口，比 7 个自然日略长，这里只数落在这 7 天里的。
+    签名卡和菜单栏图标都从这里拿，两边是同一个窗口、同一份缓存。
+    """
+    first_day, _ = window_start(7)
+    since = time.strftime("%Y-%m-%d", time.gmtime(first_day * 86400))
+    commits = add = dele = 0
+    for day, (c, a, d) in git_daily(7).items():
+        if day >= since:
+            commits, add, dele = commits + c, add + a, dele + d
+    return commits, add, dele
+
+
 def collect():
-    rows = q_all(
-        f"SELECT date(started_at/1000 + {TZ}, 'unixepoch') AS d, "
-        "COUNT(*), ROUND(SUM(computed_total_tokens)/1000000.0, 1) "
-        f"FROM model_usage WHERE d >= date('now', '+8 hours', '-6 days') "
-        "GROUP BY d ORDER BY d"
-    )
-    git = git_daily(7)
-    days = []
-    for d, reqs, total_m in rows:
-        c, add, dele = git.get(d, [0, 0, 0])
-        days.append({"date": d, "reqs": reqs, "total_m": total_m,
-                     "commits": c, "add": add, "del": dele})
-    week = {
-        "reqs": sum(x["reqs"] for x in days),
-        "total_m": round(sum(x["total_m"] for x in days), 1),
-        "commits": sum(x["commits"] for x in days),
-        "add": sum(x["add"] for x in days),
-        "del": sum(x["del"] for x in days),
-    }
-    # 近 7 天合计把 Codex 和 Claude Code 算进来；每日明细的 tokens 只有 ZCode
-    for part in (codex_daily(7), claude_daily(7)):
-        for reqs, total in part.values():
-            week["reqs"] += reqs
-            week["total_m"] += total / 1e6
-    week["total_m"] = round(week["total_m"], 1)
+    """签名卡要的数：近 7 天合计 {"week": {reqs, total_m, commits, add, del}, "updated"}
+
+    三个工具的调用次数和 tokens 按天采上来（和图表页是同一套函数，今天和前 6 个自然日），
+    7 天相加；再加上同一批日子的代码增删行。以前这里只按天列 ZCode，另外两个工具直接
+    并进合计，是只有 ZCode 那会儿留下的写法，2026-11-28 统一了。
+    """
+    first_day, _ = window_start(7)
+    reqs = tokens = 0
+    for items in usage_by_tool(7).values():
+        for row in summarize(items, first_day, split=True).values():
+            reqs += row[0]
+            tokens += sum(row[1:])
+    commits, add, dele = week_code()
     return {
-        "days": days,
-        "week": week,
+        "week": {"reqs": reqs, "total_m": round(tokens / 1e6, 1),
+                 "commits": commits, "add": add, "del": dele},
         "updated": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
 

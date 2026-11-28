@@ -421,11 +421,11 @@ class DataTests(FakeDataMixin, unittest.TestCase):
         self.assertIn("刷新 | refresh=true", out)
         self.assertNotIn("面板", "\n".join(out))  # 网页面板去掉了
 
-    def test_menubar_code_week_matches_card(self):
+    def test_code_week_matches_card(self):
         # 第 7 天前那一天的数在“近 7×24 小时”里，但不在“今天和前 6 个自然日”里，两边都不该算
         stats = {day(0): [2, 120, 30], day(1): [1, 10, 5], day(7): [9, 999, 999]}
         with mock.patch.object(server, "git_daily", return_value=stats):
-            self.assertEqual(menubar.code_week(), (3, 130, 35))
+            self.assertEqual(server.week_code(), (3, 130, 35))
             card = server.get_data()
         self.assertEqual((card["week"]["commits"], card["week"]["add"], card["week"]["del"]),
                          (3, 130, 35))
