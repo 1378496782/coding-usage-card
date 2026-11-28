@@ -19,10 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-static/echarts.min.js is Apache ECharts (https://echarts.apache.org/),
-Copyright by the Apache Software Foundation, licensed under the Apache
-License, Version 2.0. It is distributed here unmodified, with its license
-header intact.
