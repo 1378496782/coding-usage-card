@@ -7,6 +7,8 @@
   - ~/.claude/projects 下的 Claude Code 命令行会话记录，和 Claude 桌面版的
     用量清单（近 7 天合计里的 Claude Code 用量）
   - 本机 git 仓库的提交统计（代码增删行数），找哪些仓库见 find_repos()
+  - GLM 网关控制台的额度（账面余额、已用额度）：由 gateway.py 去查，这里不自己发请求，
+    只把它的缓存给图表页，见 quota_now()
 
 两个进程共用这一个文件：
   - feishu_link_preview.py 是飞书签名卡的回调，直接 import 这里的 get_data()，
@@ -25,6 +27,8 @@ from email.utils import formatdate, parsedate
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
+
+import gateway  # 控制台的额度，图表页合计行的右端要显示；它只读同目录的 .env，不依赖这里的任何东西
 
 HERE = Path(__file__).resolve().parent
 DB = Path.home() / ".zcode/cli/db/db.sqlite"
@@ -46,6 +50,8 @@ PORT = 8787
 TZ = 28800  # UTC+8
 CACHE_TTL = 60  # 数据缓存秒数
 USAGE_DAYS = 30  # 图表数据覆盖的天数
+QUOTA_TTL = 120  # 秒。控制台额度的缓存过了这么久，先把旧的给出去，后台再查
+QUOTA_RETRY = 60  # 秒。后台查额度最多这么久一次，断网时别跟着页面的请求一次次去试
 GIT_CACHE = HERE / ".cache" / "git-stats.json"  # 代码增删行数的缓存，见 git_daily()
 GIT_CACHE_TTL = 1800  # 秒。提交不会那么频繁，半小时算一次就够
 CHART = HERE / "chart.html"
@@ -54,6 +60,7 @@ STATIC = HERE / "static"
 _cache = {"ts": 0.0, "data": None}
 _usage_cache = {"ts": 0.0, "data": None, "refreshing": False}
 _usage_lock = threading.Lock()  # 只用来保证后台重算同一时刻只跑一个
+_quota = {"tried": 0.0, "refreshing": False, "state": None, "reason": ""}  # 见 quota_now()
 
 
 def q_all(sql: str, params=()):
@@ -522,6 +529,50 @@ def usage_daily(now=None) -> dict:
             "stale": time.time() - _usage_cache["ts"] > CACHE_TTL}
 
 
+def _refresh_quota():
+    """在后台查一次控制台的额度，查到了 gateway 会写它的缓存文件。结果的状态记在 _quota 里，
+    失败就留着旧数。refreshing 由 quota_now() 在启动这个线程之前就置上，这里只负责清掉。"""
+    try:
+        result = gateway.current()
+        _quota.update(state=result["state"], reason=result.get("reason", ""))
+    except Exception as e:  # noqa: BLE001
+        print(f"[quota] 后台查询失败: {type(e).__name__}: {e}", flush=True)
+    finally:
+        _quota["refreshing"] = False
+
+
+def quota_now():
+    """控制台的额度，给图表页用：(额度或 None, 是不是正在后台查)
+
+    额度是 {"remain", "used", "updated", "state"}，没配置时是 None。读的是 gateway 的缓存文件
+    （gateway.CACHE）。菜单栏图标每 5 分钟查一次额度也会写它，所以这里拿到的通常就是图标上
+    那个数，两边不用各查各的。缓存过了 QUOTA_TTL 秒就像用量一样不等人：先把旧的给出去，
+    同时在后台再查一次，页面过一会儿再来要就是新的。没配过（.env 里没地址，或者没有登录态）
+    时 current() 不会发请求，这里也就跟着是 None。登录态失效时只有 state 和 reason，页面看到
+    这个状态就不显示旧数。
+
+    第二个返回值在启动后台查询的那一刻就定了：后台查询可能几十毫秒就完事，等组装响应时
+    再去读标志位，读到的可能已经是“查完了”，页面就不会再来取新的。
+    """
+    now = time.time()
+    data = gateway.read_cache()  # 先把旧数拿到手，再去启动后台查询，不然两者抢着读写同一个文件
+    try:
+        age = now - gateway.CACHE.stat().st_mtime
+    except OSError:
+        age = float("inf")  # 还没有缓存文件
+    updating = _quota["refreshing"]  # 上一个请求启动的查询还没完
+    if age > QUOTA_TTL and now - _quota["tried"] > QUOTA_RETRY and not _quota["refreshing"]:
+        _quota.update(tried=now, refreshing=True)
+        updating = True
+        try:
+            threading.Thread(target=_refresh_quota, daemon=True).start()
+        except RuntimeError:  # 起不了线程（极少见），别让 refreshing 一直挂着
+            _quota["refreshing"] = False
+    if _quota["state"] == "expired":
+        return {"state": "expired", "reason": _quota["reason"]}, updating
+    return ({**data, "state": "ok"} if data else None), updating
+
+
 def chart_version() -> str:
     """chart.html 的版本号。页面发现它变了就重新加载自己，浮层里跟着换成新页面"""
     try:
@@ -599,13 +650,18 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/data.json":
             try:
                 data = usage_daily()
+                quota, updating = quota_now()
             except Exception as e:  # noqa: BLE001
                 self.send_error(503, f"data unavailable: {e}")
                 return
             # updated 是数据算出来的时刻，不是回这个响应的时刻：stale 为真时两者差着一会儿
-            payload = {**data, "updated": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(data["computed"])),
+            payload = {**data, "quota": quota,
+                       "updated": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(data["computed"])),
                        "chart_version": chart_version()}
             del payload["computed"]
+            # 额度正在后台查也算“更新中”，页面看到 stale 会过 1.2 秒再来取一次。
+            # 手里连旧数都没有时（没配置）不算，免得页面白等一轮
+            payload["stale"] = data["stale"] or (updating and quota is not None)
             self.send_bytes(json.dumps(payload).encode("utf-8"),
                             "application/json; charset=utf-8")
         elif path == "/chart":

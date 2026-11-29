@@ -272,6 +272,9 @@ class FakeDataMixin:
         for cache in (server._cache, server._usage_cache):
             cache.update({"ts": 0.0, "data": None})
             self.addCleanup(cache.update, {"ts": 0.0, "data": None})
+        quota = server._quota  # 额度的后台查询状态也一样归零，不然上一条测试的“一分钟内不再查”会带过来
+        quota.update({"tried": 0.0, "refreshing": False, "state": None, "reason": ""})
+        self.addCleanup(quota.update, {"tried": 0.0, "refreshing": False, "state": None, "reason": ""})
 
     @staticmethod
     def by_day_model(items):
@@ -938,13 +941,79 @@ class HttpTests(FakeDataMixin, unittest.TestCase):
         self.assertFalse(data["stale"])  # 第一次是现算的，不是旧数
         self.assertNotIn("computed", data)  # 内部字段，只用来生成 updated
         self.assertEqual(data["models"]["glm-5.4"]["ZCode"][day(1)], [1, 100, 800, 100, 50])
+        self.assertIsNone(data["quota"])  # 没配控制台（测试里没有登录态）：额度这一块没有，也不发请求
 
     def test_chart_page_and_script(self):
         status, ctype, body = self.get("/chart")
         self.assertEqual((status, "html" in ctype), (200, True))
         self.assertIn(b"/static/echarts.min.js", body)
+        self.assertIn(b"function quotaSpan", body)  # 合计行右端的控制台额度
         status, ctype, body = self.get("/static/echarts.min.js")
         self.assertEqual((status, "javascript" in ctype, len(body) > 900_000), (200, True, True))
+
+    def quota_payload(self, used, updated="2026-11-29 22:50:50"):
+        return {"state": "ok", "remain": 230.58, "used": used, "updated": updated}
+
+    def test_data_json_has_quota_from_the_gateway_cache(self):
+        # 图表页的额度读的是 gateway 的缓存文件，图标脚本每 5 分钟查一次写的也是它，两边不用各查各的
+        write(gateway.CACHE, json.dumps({"remain": 230.58, "used": 218.98,
+                                         "updated": "2026-11-29 22:50:50"}).encode())
+        with mock.patch.object(server, "_refresh_quota") as refresh:
+            data = json.loads(self.get("/data.json")[2])
+        self.assertEqual(data["quota"], {"remain": 230.58, "used": 218.98,
+                                         "updated": "2026-11-29 22:50:50", "state": "ok"})
+        self.assertFalse(data["stale"])
+        refresh.assert_not_called()  # 缓存是刚写的，不用再查
+
+    def test_data_json_refreshes_stale_quota_in_background(self):
+        write(gateway.CACHE, json.dumps({"remain": 239.25, "used": 209.58,
+                                         "updated": "2026-11-29 21:50:12"}).encode(), mtime=time.time() - 600)
+        calls = []
+
+        def current():  # 和真的 gateway.current() 一样：查到了就把缓存文件盖掉
+            calls.append(1)
+            result = self.quota_payload(218.98)
+            write(gateway.CACHE, json.dumps({k: result[k] for k in ("remain", "used", "updated")}).encode())
+            return result
+
+        with mock.patch.object(gateway, "current", side_effect=current):
+            data = json.loads(self.get("/data.json")[2])
+            self.assertEqual((data["quota"]["used"], data["stale"]), (209.58, True))  # 旧数立刻给，同时标着“更新中”
+            for _ in range(500):  # 等后台线程查完
+                if calls and not server._quota["refreshing"]:
+                    break
+                time.sleep(0.01)
+            data = json.loads(self.get("/data.json")[2])
+            self.assertEqual((data["quota"]["used"], data["stale"]), (218.98, False))  # 页面 1.2 秒后再来取就是新的
+            self.get("/data.json")
+            self.assertEqual(calls, [1])  # 缓存新着，不再查
+
+    def test_data_json_does_not_hammer_the_gateway_when_quota_stays_stale(self):
+        # 一直拿不到新的（断网）：缓存始终是旧的，页面又每 1.2 秒来取一次，后台最多一分钟查一次
+        write(gateway.CACHE, json.dumps({"remain": 239.25, "used": 209.58,
+                                         "updated": "2026-11-29 21:50:12"}).encode(), mtime=time.time() - 600)
+        refresh = mock.patch.object(server, "_refresh_quota", side_effect=lambda: server._quota.update(refreshing=False))
+        with refresh as fake:
+            first = json.loads(self.get("/data.json")[2])
+            for _ in range(500):
+                if not server._quota["refreshing"]:
+                    break
+                time.sleep(0.01)
+            for _ in range(5):
+                again = json.loads(self.get("/data.json")[2])
+            self.assertEqual(fake.call_count, 1)
+        self.assertEqual(first["quota"]["used"], 209.58)
+        self.assertTrue(first["stale"])  # 正在查：页面会再来取
+        self.assertFalse(again["stale"])  # 查过了还是旧的：不再让页面空转，显示的就是 21:50 的数
+        self.assertEqual(again["quota"]["updated"], "2026-11-29 21:50:12")
+
+    def test_data_json_hides_numbers_when_login_expired(self):
+        write(gateway.CACHE, json.dumps({"remain": 239.25, "used": 209.58,
+                                         "updated": "2026-11-29 21:50:12"}).encode())
+        server._quota.update(state="expired", reason="续期被拒（HTTP 401）")
+        with mock.patch.object(server, "_refresh_quota"):
+            data = json.loads(self.get("/data.json")[2])
+        self.assertEqual(data["quota"], {"state": "expired", "reason": "续期被拒（HTTP 401）"})
 
     def test_root_redirects_to_chart(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)

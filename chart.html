@@ -10,10 +10,10 @@
 <style>
 :root { color-scheme: light dark;
         --bg: #f1f5f9; --card: #ffffff; --text: #0f172a; --muted: #64748b; --line: #e2e8f0;
-        --hover: rgba(15, 23, 42, .05); }
+        --hover: rgba(15, 23, 42, .05); --warn: #d70015; }
 @media (prefers-color-scheme: dark) {
   :root { --bg: #0f172a; --card: #1e293b; --text: #e2e8f0; --muted: #94a3b8; --line: #334155;
-          --hover: rgba(255, 255, 255, .07); }
+          --hover: rgba(255, 255, 255, .07); --warn: #ff453a; }
 }
 * { box-sizing: border-box; }
 /* 正好铺满网页区域，多宽多高都跟着变，不出滚动条 */
@@ -35,6 +35,10 @@ h2.gap { margin-top: 10px; }
 .summary { flex: none; display: flex; gap: 26px; align-items: baseline; margin-bottom: 10px; padding: 7px 12px;
            white-space: nowrap; overflow: hidden; }
 .summary b { font-size: 20px; font-weight: 700; margin-left: 5px; font-variant-numeric: tabular-nums; }
+/* 合计行右端的控制台额度：靠右放。整行不到 800px 就放不下了，与其被裁掉半截数字，不如窄于 840px 时不显示 */
+.quota { display: flex; gap: 14px; align-items: baseline; }
+@media (max-width: 840px) { .quota { display: none; } }
+.quota.warn { color: var(--warn); }
 /* 三张卡片平分剩下的高度：今日、每天的图、模型排行 */
 .row { flex: 1; min-height: 0; display: grid; grid-template-columns: 300px minmax(0, 1fr) 340px;
        gap: 10px; align-items: stretch; margin-bottom: 10px; }
@@ -116,8 +120,10 @@ h2.gap { margin-top: 10px; }
 // 数据来自 /data.json：
 //   {days: [日期…], tools: [工具…], updated, chart_version, stale,
 //    usage:  {工具: {日期: [调用数, 非缓存输入, 缓存读, 缓存写, 输出]}},
-//    models: {模型: {工具: {日期: [调用数, 非缓存输入, 缓存读, 缓存写, 输出]}}}}
+//    models: {模型: {工具: {日期: [调用数, 非缓存输入, 缓存读, 缓存写, 输出]}}},
+//    quota: {state: "ok", remain, used, updated} | {state: "expired", reason} | 未配置时没有}
 // stale 为真表示这是服务器上一次算好的数，后台正在重算：先画出来，过一会儿再取一次
+// quota 是 GLM 网关控制台的额度（美元，累计数），和上面按天算的 token 不是一个口径
 const EMPTY = [0, 0, 0, 0, 0];
 const PALETTE = ["#38bdf8", "#f59e0b", "#34d399", "#a78bfa", "#f472b6",
                  "#facc15", "#fb7185", "#a3e635"];
@@ -375,7 +381,25 @@ function summary() {
   const g = grandOn(dates);
   document.getElementById("summary").innerHTML =
     `<span>近 ${state.days} 天<b>${fmt(total(g))}</b></span>` +
-    `<span class="muted">其中缓存读 ${pct(g[2], total(g))} · 共 ${int(g[0])} 次调用</span>`;
+    `<span class="muted">其中缓存读 ${pct(g[2], total(g))} · 共 ${int(g[0])} 次调用</span>` +
+    quotaSpan();
+}
+
+function money(n) { return (n < 0 ? "-$" : "$") + Math.abs(n).toLocaleString("en-US",
+  { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+// 合计行右端的控制台额度。没配置就没有这一块；登录态失效时不显示旧数，只提示。
+// 数超过 10 分钟没更新（图标脚本没在跑，或者一直拿不到新的）就把时刻写出来
+function quotaSpan() {
+  const q = state.data.quota;
+  if (!q) return "";
+  if (q.state !== "ok") {
+    return `<span class="spacer"></span><span class="quota warn" title="${q.reason || ""}">GLM 网关额度 · 登录态失效</span>`;
+  }
+  const age = Date.now() - Date.parse(q.updated.replace(" ", "T") + "+08:00");  // 服务器给的是北京时间
+  const when = age > 10 * 60000 ? `（${q.updated.slice(11, 16)} 的数）` : "";
+  return `<span class="spacer"></span><span class="quota" title="GLM 网关控制台的额度，更新于 ${q.updated}">` +
+         `<span>GLM 网关额度 · 已用<b>${money(q.used)}</b></span>` +
+         `<span class="muted">账面余额 ${money(q.remain)}${when}</span></span>`;
 }
 
 function render() {
