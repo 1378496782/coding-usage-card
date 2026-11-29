@@ -11,7 +11,7 @@
 set -u
 
 PORT=8787
-PLUGIN_NAME=ai-usage.20m.sh  # 20m 是 SwiftBar 的刷新间隔
+PLUGIN_NAME=ai-usage.5m.sh  # 5m 是 SwiftBar 的刷新间隔，5 分钟
 LABELS="com.$(whoami).coding-usage-card"
 AGENTS="$HOME/Library/LaunchAgents"
 
@@ -185,7 +185,7 @@ if [ -n "$PLUGIN_DIR" ]; then
   generated=$(mktemp) || die "建临时文件失败"
   cat > "$generated" <<PLUGIN
 #!/bin/bash
-# coding-usage-card 的菜单栏图标：内容在仓库的 menubar.py 里，文件名里的 20m 是每 20 分钟刷新
+# coding-usage-card 的菜单栏图标：内容在仓库的 menubar.py 里，文件名里的 5m 是每 5 分钟刷新
 # 这个文件由 install.sh 生成，要改就改 install.sh 再重新运行
 DIR="$(bash_quote "$DIR")"
 exec "\$DIR/.venv/bin/python" -B "\$DIR/menubar.py"

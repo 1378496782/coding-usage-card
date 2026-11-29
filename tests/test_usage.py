@@ -431,7 +431,9 @@ class DataTests(FakeDataMixin, unittest.TestCase):
         self.assertIsNone(re.search(r"[\u4e00-\u9fff]", title["zh_cn"]))
 
     def test_menubar_opens_chart_on_left_click(self):
-        with mock.patch.object(server, "git_daily", return_value={day(0): [2, 120, 30]}):
+        # fetch mock 成失败：走本地兜底，用上面造的假数据算出 2.60B，不碰真服务
+        with mock.patch.object(menubar, "fetch_usage", side_effect=OSError("服务没起")), \
+                mock.patch.object(server, "git_daily", return_value={day(0): [2, 120, 30]}):
             out = menubar.build()
         title = out[0]
         self.assertTrue(title.startswith(":bolt.fill: 2.60B | "), title)  # 今天三个工具之和
@@ -449,6 +451,24 @@ class DataTests(FakeDataMixin, unittest.TestCase):
         self.assertIn("在浏览器里打开图表 | href=http://127.0.0.1:8787/chart", out)
         self.assertIn("刷新 | refresh=true", out)
         self.assertNotIn("面板", "\n".join(out))  # 网页面板去掉了
+
+    def test_menubar_prefers_chart_server_cache(self):
+        # 服务在跑：今日数和“更新于”直接来自 /data.json，不再自己算
+        fake = {"days": [day(1), day(0)],
+                "usage": {"ZCode": {day(0): [2, 20 * BIG, 30 * BIG, 40 * BIG, 10 * BIG]}},
+                "updated": "2026-11-29 16:51:32"}
+        with mock.patch.object(menubar, "fetch_usage", return_value=fake):
+            out = menubar.build()
+        self.assertTrue(out[0].startswith(":bolt.fill: 100.0M | "), out[0])  # (20+30+40+10) * 1M
+        self.assertIn("左键看图表 · 更新于 16:51", out[2])  # 取的是数据算出来的时刻，不是脚本运行时刻
+
+    def test_menubar_fallback_when_updated_missing(self):
+        # 本地兜底的数据没有 updated 字段，退回脚本运行时刻，也不该报错
+        fake = {"days": [day(0)], "usage": {"Codex": {day(0): [1, 5 * BIG, 0, 0, 0]}}}
+        with mock.patch.object(menubar, "fetch_usage", return_value=fake):
+            out = menubar.build()
+        self.assertTrue(out[0].startswith(":bolt.fill: 5.0M | "), out[0])
+        self.assertRegex(out[2], r"左键看图表 · 更新于 \d{2}:\d{2}")
 
     def test_code_week_matches_card(self):
         # 第 7 天前那一天的数在“近 7×24 小时”里，但不在“今天和前 6 个自然日”里，两边都不该算
