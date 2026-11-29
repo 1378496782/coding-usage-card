@@ -3,7 +3,7 @@
 #
 #   bash install.sh              交互式，一路回车就是只装菜单栏图标和图表页
 #   bash install.sh --feishu     连飞书签名卡一起装（需要飞书自建应用的凭证）
-#   bash install.sh --uninstall  卸掉本脚本装的东西（.venv、.env、logs 不动）
+#   bash install.sh --uninstall  卸掉本脚本装的东西（.venv、.env、logs 不动；控制台的登录态会删掉）
 #
 # 不想被提问加 --yes；目录不想自动探测，用 --dir、--plugin-dir 指定。
 # 重复运行是安全的，等于按仓库当前的内容把插件脚本和服务配置更新一遍。
@@ -96,6 +96,10 @@ if [ "$MODE" = uninstall ]; then
       rm -f "$AGENTS/$LABELS.$name.plist" && note "已删 $AGENTS/$LABELS.$name.plist"
     fi
   done
+  # 控制台的登录态在管理接口那里代表本人的一切权限，卸了就不该留着
+  if [ -f "$DIR/.cache/gateway-session.json" ]; then
+    rm -f "$DIR/.cache/gateway-session.json" && note "已删控制台的登录态 .cache/gateway-session.json"
+  fi
   if [ -n "$PLUGIN_DIR" ] && [ -f "$PLUGIN_DIR/$PLUGIN_NAME" ]; then
     rm -f "$PLUGIN_DIR/$PLUGIN_NAME" && note "已删 $PLUGIN_DIR/$PLUGIN_NAME"
     open -g "swiftbar://refreshallplugins" 2>/dev/null

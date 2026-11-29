@@ -5,21 +5,28 @@
     .venv/bin/python -B -m unittest discover -s tests -v
 
 不读本机真实的用量：用量库、Codex 和 Claude Code 的记录都是现造的临时文件，
-日期按“今天”往前推算，哪天跑结果都一样。
+日期按“今天”往前推算，哪天跑结果都一样。网关额度那一段打的是测试里现起的假控制台，
+控制台的登录态也放临时目录，不碰真的登录态，也不连外网。
 """
+import base64
 import calendar
 import datetime
 import http.client
 import http.server
+import io
 import json
 import os
 import re
 import shutil
+import socket
 import sqlite3
+import stat
+import subprocess
 import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import urllib.error
 import urllib.request
@@ -30,6 +37,7 @@ from unittest import mock
 BASE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE))
 
+import gateway  # noqa: E402
 import menubar  # noqa: E402
 import server  # noqa: E402
 
@@ -62,6 +70,19 @@ def iso(offset, *clock):
 def millis(offset, *clock):
     """用量库和桌面版清单里的毫秒时间戳"""
     return int(moment(offset, *clock).timestamp() * 1000)
+
+
+def jwt(exp, **extra):
+    """长得像 accessToken 的字符串：JWT 的样子，第二段里写着过期时刻，签名随便
+
+    refreshToken 也是这个样子，多一个生效时刻 nbf：jwt(过期时刻, nbf=生效时刻)。
+    """
+    def part(raw):
+        return base64.urlsafe_b64encode(raw).decode().rstrip("=")
+
+    header = part(b'{"alg":"ES256"}')
+    payload = part(json.dumps({"sub": "ou_test", "exp": exp, **extra}).encode())
+    return f"{header}.{payload}.sig"
 
 
 def codex_usage(rid, when, inp=0, cached=0, write=0, out=0):
@@ -241,6 +262,12 @@ class FakeDataMixin:
             GIT_CACHE=self.root / "git-stats.json")  # 代码行数的缓存也放临时目录，不碰真的
         patcher.start()
         self.addCleanup(patcher.stop)
+        # 控制台的登录态和额度缓存也放临时目录：本机要是真的配过登录态，测试不能拿它去连外网
+        gate = mock.patch.multiple(
+            gateway, SESSION=self.root / "gateway-session.json", CACHE=self.root / "gateway-quota.json",
+            LOCK=self.root / "gateway-session.lock")
+        gate.start()
+        self.addCleanup(gate.stop)
         # collect() 里的 SQL 用真实时钟，所以数据按真实的“今天”造；缓存每次从零开始
         for cache in (server._cache, server._usage_cache):
             cache.update({"ts": 0.0, "data": None})
@@ -470,6 +497,70 @@ class DataTests(FakeDataMixin, unittest.TestCase):
         self.assertTrue(out[0].startswith(":bolt.fill: 5.0M | "), out[0])
         self.assertRegex(out[2], r"左键看图表 · 更新于 \d{2}:\d{2}")
 
+    def quota_section(self, quota):
+        """给了额度的状态，返回 (标题行, “GLM 网关额度”那一段的菜单行)
+
+        今日数固定是 100.0M，控制台地址固定是 https://console.example.com（真实的在 .env 里，不写进仓库）
+        """
+        fake = {"days": [day(0)], "usage": {"Codex": {day(0): [1, 100 * BIG, 0, 0, 0]}}}
+        with mock.patch.object(menubar, "fetch_usage", return_value=fake), \
+                mock.patch.object(gateway, "BASE", "https://console.example.com"), \
+                mock.patch.object(gateway, "current", return_value=quota):
+            out = menubar.build()
+        return out[0], out[3:out.index("今天最费 token 的会话 · ZCode") - 1]
+
+    def test_menubar_has_no_quota_section_when_not_configured(self):
+        title, section = self.quota_section({"state": "unconfigured", "reason": "还没有登录态"})
+        self.assertTrue(title.startswith(":bolt.fill: 100.0M | "), title)
+        self.assertEqual(section, [])
+
+    def test_menubar_shows_gateway_quota(self):
+        title, section = self.quota_section({"state": "ok", "remain": 239.25, "used": 209.58,
+                                             "updated": f"{day(0)} 21:50:12"})
+        self.assertTrue(title.startswith(":bolt.fill: 100.0M · $239.25 | "), title)  # 标题后面跟账面余额
+        self.assertNotIn("color=", title)  # 余额够，图标不变红
+        self.assertEqual(section, [
+            "---", "GLM 网关额度 · 更新于 21:50",
+            f"账面余额 {'$239.25':>9} | {menubar.MONO}",  # 金额右对齐，小数点才对得齐
+            f"已用额度 {'$209.58':>9} | {menubar.MONO}",
+            "打开控制台 | href=https://console.example.com/default/dashboard"])
+
+    def test_menubar_marks_low_balance_red(self):
+        quota = {"state": "ok", "remain": 12.5, "used": 1234.5, "updated": f"{day(1)} 23:59:59"}
+        title, section = self.quota_section(quota)
+        self.assertTrue(title.startswith(":bolt.fill: 100.0M · $12.50 | "), title)
+        self.assertTrue(title.endswith(f"{menubar.CHART} {menubar.RED}"), title)  # 不足 $50，图标变红
+        self.assertEqual(section[1], f"GLM 网关额度 · 更新于 {day(1)[5:]} 23:59")  # 不是今天的数带上月日
+        self.assertEqual(section[2:4], [f"账面余额 {'$12.50':>9} | {menubar.MONO} {menubar.RED}",
+                                         f"已用额度 {'$1,234.50':>9} | {menubar.MONO}"])  # 只有余额那行红
+
+    def test_menubar_quota_when_stale_or_expired(self):
+        link = "打开控制台 | href=https://console.example.com/default/dashboard"
+        dim = f"{menubar.MONO} {menubar.DIM}"
+        stale = {"state": "stale", "remain": 12.5, "used": 436.5, "updated": f"{day(0)} 09:05:00",
+                 "reason": "连不上控制台"}
+        title, section = self.quota_section(stale)
+        self.assertTrue(title.startswith(":bolt.fill: 100.0M · $12.50 | "), title)
+        self.assertNotIn("color=", title)  # 顶着的旧数不变红，哪怕它已经不足
+        self.assertEqual(section, [
+            "---", f"GLM 网关额度 · 没拿到新的（连不上控制台），下面是 09:05 的数 | {menubar.DIM}",
+            f"账面余额 {'$12.50':>9} | {dim}", f"已用额度 {'$436.50':>9} | {dim}", link])
+        title, section = self.quota_section({"state": "stale", "reason": "额度接口返回 HTTP 503"})
+        self.assertTrue(title.startswith(":bolt.fill: 100.0M | "), title)  # 从没拿到过数，标题里就没有余额
+        self.assertEqual(section, ["---", f"GLM 网关额度 · 暂时拿不到（额度接口返回 HTTP 503） | {menubar.DIM}",
+                                   link])
+        title, section = self.quota_section({"state": "expired", "reason": "续期被拒（HTTP 401）"})
+        self.assertTrue(title.startswith(":bolt.fill: 100.0M | "), title)
+        self.assertEqual(section, ["---", f"GLM 网关额度 · 登录态失效，按 README 重新登录 | {menubar.RED}",
+                                   link])
+
+    def test_menubar_survives_a_crash_in_the_gateway_part(self):
+        with mock.patch.object(menubar, "fetch_usage", return_value={"days": [day(0)], "usage": {}}), \
+                mock.patch.object(gateway, "current", side_effect=RuntimeError("boom")):
+            out = menubar.build()  # 额度那块出什么岔子都不能把图标带倒
+        self.assertTrue(out[0].startswith(":bolt.fill: 0.0M | "), out[0])
+        self.assertIn("刷新 | refresh=true", out)
+
     def test_code_week_matches_card(self):
         # 第 7 天前那一天的数在“近 7×24 小时”里，但不在“今天和前 6 个自然日”里，两边都不该算
         stats = {day(0): [2, 120, 30], day(1): [1, 10, 5], day(7): [9, 999, 999]}
@@ -490,6 +581,328 @@ class DataTests(FakeDataMixin, unittest.TestCase):
             os.close(read_fd)
         self.assertIn("读取失败", first)
         self.assertIn("webview=true", first)
+
+
+Fake = types.SimpleNamespace(  # 假平台的共享状态，下面两台假主机都用它
+    valid=("", ""),  # 眼下有效的一对 (accessToken, refreshToken)
+    seen=[],  # 收到的请求：(路径, Authorization 头, 请求体)
+    issued=10,  # 发出去的第几对，只用来起名
+    reject_quota=False,  # 为真时额度接口对谁都回 401
+    summary=None,  # 不为空时额度接口原样返回它
+    refresh_reply=None,  # 不为空时换登录态接口回它，不给正常的那一对
+    refresh_delay=0)  # 换登录态前先睡这么久，测锁用
+
+
+class FakePlatform(http.server.BaseHTTPRequestHandler):
+    """假的 GLM 平台，只会两个 POST：换登录态、查额度
+
+    真的平台是两台主机：额度接口在控制台（网关）那台，换登录态在登录服务那台。
+    这里相应起两个端口，各答各的（见子类的 allowed），请求发错
+    机器回 404，所以两个基地址写反了会在这里露馅（2026-11-29 真踩过）。状态都在 Fake 里：
+    每换一次发一对新的 refreshToken，旧的作废。
+    """
+    allowed = ()
+
+    def do_POST(self):
+        if self.path not in self.allowed:
+            self.reply(404, {"error": "not found"})
+            return
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        auth = self.headers.get("Authorization")
+        Fake.seen.append((self.path, auth, json.loads(body or b"null")))
+        token = (auth or "").replace("Bearer ", "", 1)
+        if self.path == "/api/v3/user/refresh":
+            time.sleep(Fake.refresh_delay)
+            if token != Fake.valid[1]:
+                self.reply(401, {"code": 401, "reason": "Unauthorized", "message": "Authorization failed"})
+            elif Fake.refresh_reply is not None:  # 测试指定了回复内容，那服务端这一对就不换
+                self.reply(200, Fake.refresh_reply)
+            else:
+                Fake.issued += 1
+                Fake.valid = (jwt(time.time() + 3600), f"r{Fake.issued}")
+                self.reply(200, {"accessToken": Fake.valid[0], "refreshToken": Fake.valid[1]})
+        elif self.path == "/api/v1/usage/quota-summary":
+            if token == Fake.valid[0] and not Fake.reject_quota:
+                self.reply(200, {"summary": Fake.summary if Fake.summary is not None else {
+                    "remain": "239250000000", "totalRecharged": "449000000000", "totalUsed": "209580000000"}})
+            else:
+                self.reply(401, {"error": "Invalid signature"})
+
+    def reply(self, status, data):
+        payload = json.dumps(data).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
+    def log_message(self, *args):  # 静默访问日志
+        pass
+
+
+class FakeLoginApi(FakePlatform):
+    allowed = ("/api/v3/user/refresh",)
+
+
+class FakeQuotaApi(FakePlatform):
+    allowed = ("/api/v1/usage/quota-summary",)
+
+
+class GatewayTests(unittest.TestCase):
+    """gateway.py 跟假平台打交道：登录态、缓存、锁都放临时目录"""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="gateway-test-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        login = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeLoginApi)
+        quota = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeQuotaApi)
+        for srv in (login, quota):
+            # poll_interval 调小：默认 0.5 秒才看一眼该不该停，两台服务器每条测试收尾就白等一秒
+            threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.02}, daemon=True).start()
+            self.addCleanup(srv.server_close)
+            self.addCleanup(srv.shutdown)
+        for name, value in (("seen", []), ("issued", 10), ("reject_quota", False), ("summary", None),
+                            ("refresh_reply", None), ("refresh_delay", 0),
+                            ("valid", (jwt(time.time() + 3600), "r1"))):
+            setattr(Fake, name, value)
+            self.addCleanup(setattr, Fake, name, value)  # 各项测试互不串台
+        patcher = mock.patch.multiple(
+            gateway, BASE=f"http://127.0.0.1:{quota.server_address[1]}",
+            MANAGEMENT=f"http://127.0.0.1:{login.server_address[1]}",
+            SESSION=self.root / "gateway-session.json", CACHE=self.root / "gateway-quota.json",
+            LOCK=self.root / "gateway-session.lock",
+            OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({})))  # 不走系统代理，直连本机
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def sign_in(self, access=None, refresh="r1"):
+        """往登录态文件里写一对令牌，不给 accessToken 就是眼下有效的那一个"""
+        gateway.write_session({"accessToken": access or Fake.valid[0], "refreshToken": refresh})
+
+    @staticmethod
+    def paths():
+        return [path for path, _, _ in Fake.seen]
+
+    def closed_port(self):
+        """要一个肯定没人监听的端口：开一个再关掉"""
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            return sock.getsockname()[1]
+
+    def test_quota_reads_both_amounts(self):
+        self.sign_in()
+        got = gateway.current()
+        self.assertEqual(got, {"state": "ok", "remain": 239.25, "used": 209.58, "updated": got["updated"]})
+        self.assertEqual(Fake.seen, [("/api/v1/usage/quota-summary", f"Bearer {Fake.valid[0]}",
+                                             {"group": "default"})])
+        # 拿到的数记进缓存（不含 state），断网时顶着用
+        self.assertEqual(gateway.read_cache(), {key: got[key] for key in ("remain", "used", "updated")})
+
+    def test_expiring_token_is_refreshed_before_use(self):
+        self.sign_in(access=jwt(time.time() + 30))  # 还有半分钟就过期
+        got = gateway.current()
+        self.assertEqual(got["state"], "ok")
+        self.assertEqual([(p, a) for p, a, _ in Fake.seen], [
+            ("/api/v3/user/refresh", "Bearer r1"),  # 先换
+            ("/api/v1/usage/quota-summary", f"Bearer {Fake.valid[0]}")])  # 再拿新的去查
+        self.assertEqual(gateway.read_session(),  # 新的一对存回文件
+                         {"accessToken": Fake.valid[0], "refreshToken": "r11"})
+
+    def test_401_means_refresh_then_retry_once(self):
+        self.sign_in(access=jwt(time.time() + 3600))  # 看着没过期，服务端已经不认了
+        got = gateway.current()
+        self.assertEqual(got["state"], "ok")
+        self.assertEqual(self.paths(), ["/api/v1/usage/quota-summary", "/api/v3/user/refresh",
+                                        "/api/v1/usage/quota-summary"])
+
+    def test_still_401_after_refresh_is_expired(self):
+        self.sign_in()
+        Fake.reject_quota = True
+        got = gateway.current()
+        self.assertEqual((got["state"], len(Fake.seen)), ("expired", 3))  # 查、换、再查，到此为止
+
+    def test_rejected_refresh_is_expired(self):
+        self.sign_in(access=jwt(time.time() - 10), refresh="r0")  # refreshToken 早被换掉了
+        got = gateway.current()
+        self.assertEqual(set(got), {"state", "reason"})
+        self.assertEqual(got["state"], "expired")
+        self.assertEqual(self.paths(), ["/api/v3/user/refresh"])  # 换都换不了，不去查了
+
+    def test_refresh_too_early_is_stale_not_expired(self):
+        # 真的 refreshToken 要到 accessToken 过期前半小时才生效（nbf），在那之前服务端一律拒。
+        # 那不是登录态失效：不去问服务端，也不标红
+        now = time.time()
+        self.sign_in(access=jwt(now + 30), refresh=jwt(now + 30 * 86400, nbf=now + 1800))
+        got = gateway.current()
+        self.assertEqual((got["state"], got["reason"]), ("stale", "还没到换登录态的时间"))
+        self.assertEqual(Fake.seen, [])  # 问都没问登录服务
+        # 到了生效时间就能换了：accessToken 还剩一分钟，refreshToken 刚生效
+        Fake.seen.clear()
+        refresh = jwt(now + 30 * 86400, nbf=now - 1)
+        Fake.valid = (jwt(now + 30), refresh)
+        self.sign_in(access=Fake.valid[0], refresh=refresh)
+        self.assertEqual(gateway.current()["state"], "ok")
+        self.assertEqual(self.paths(), ["/api/v3/user/refresh", "/api/v1/usage/quota-summary"])
+
+    def test_login_past_30_days_is_expired_without_asking(self):
+        self.sign_in(access=jwt(time.time() - 10), refresh=jwt(time.time() - 86400, nbf=1))
+        got = gateway.current()
+        self.assertEqual((got["state"], got["reason"]), ("expired", "登录态到期了（登录后 30 天），重新导入一次"))
+        self.assertEqual(Fake.seen, [])
+
+    def test_refresh_goes_to_the_login_service_not_the_gateway(self):
+        # 续期接口只在登录服务那台上有。2026-11-29 把它发到网关那边，回的是 405
+        self.sign_in(access=jwt(time.time() + 30))
+        with mock.patch.object(gateway, "MANAGEMENT", gateway.BASE):
+            got = gateway.current()
+        self.assertEqual((got["state"], got["reason"]), ("stale", "续期失败（HTTP 404）"))
+
+    def test_login_service_unreachable_is_stale_not_expired(self):
+        # 登录服务是内网地址，不在公司网络里时连不上。这只说明这次换不了，回到网络里下次就好，不用重新登录
+        self.sign_in(access=jwt(time.time() + 30))
+        with mock.patch.object(gateway, "MANAGEMENT", f"http://127.0.0.1:{self.closed_port()}"):
+            got = gateway.current()
+        self.assertEqual((got["state"], got["reason"]), ("stale", "连不上登录服务"))
+        self.assertEqual(self.paths(), [])
+
+    def test_without_session_nothing_is_requested(self):
+        self.assertEqual(gateway.current(), {"state": "unconfigured", "reason": "还没有登录态"})
+        gateway.SESSION.write_text("坏掉的文件")  # 读不出来也当没配置
+        self.assertEqual(gateway.current()["state"], "unconfigured")
+        self.assertEqual(Fake.seen, [])
+
+    def test_addresses_come_from_the_env_file(self):
+        # 控制台和登录服务的地址不写死在仓库里，从 .env 读；环境变量里已有的优先；末尾的斜杠去掉
+        env = self.root / "env"
+        env.write_text("# 注释\n\nGATEWAY_URL = https://console.example.com/  \n"
+                       "GATEWAY_MANAGEMENT_URL=https://login.example.com\n没有等号的行\n")
+        with mock.patch.dict(os.environ):  # 退出时原样恢复
+            for key in ("GATEWAY_URL", "GATEWAY_MANAGEMENT_URL"):
+                os.environ.pop(key, None)  # 模块导入时从本机真实 .env 读进来的，不许影响这条测试
+            gateway.load_env(env)
+            self.assertEqual(gateway.addresses(),
+                             ("https://console.example.com", "https://login.example.com"))
+            os.environ["GATEWAY_URL"] = "https://from-shell.example.com/"
+            gateway.load_env(env)  # 环境里已有的优先，再读一遍也不覆盖
+            self.assertEqual(gateway.addresses(),
+                             ("https://from-shell.example.com", "https://login.example.com"))
+        gateway.load_env(self.root / "没有这个文件")  # 没配的人没有 .env，不报错
+
+    def test_without_addresses_nothing_is_requested(self):
+        # 登录态有了、地址没填（或者填得不像网址）：一样当没配置，不拿着它去发请求
+        self.sign_in()
+        for base, login in (("", ""), ("console.example.com", "https://login.example.com"),
+                            ("https://console.example.com", "login.example.com/")):
+            with self.subTest(base=base, login=login), mock.patch.multiple(gateway, BASE=base, MANAGEMENT=login):
+                got = gateway.current()
+                self.assertEqual(got["state"], "unconfigured")
+                self.assertIn("GATEWAY_URL", got["reason"])
+        self.assertEqual(Fake.seen, [])
+
+    def test_offline_shows_the_last_numbers(self):
+        self.sign_in()
+        first = gateway.current()
+        with mock.patch.object(gateway, "BASE", f"http://127.0.0.1:{self.closed_port()}"):
+            got = gateway.current()
+            self.assertEqual(got, {**first, "state": "stale", "reason": "连不上控制台"})
+            gateway.CACHE.unlink()
+            self.assertEqual(gateway.current(), {"state": "stale", "reason": "连不上控制台"})  # 从没拿到过就没有数
+
+    def test_unreadable_amounts_are_stale_not_a_wrong_number(self):
+        self.sign_in()
+        for summary in ({"remain": "239.25", "totalUsed": "209.58"},  # 不是十亿分之一美元
+                        {"remain": 239.25, "totalUsed": 209.58},    # 小数更不能当成 0 美元显示
+                        {"totalUsed": "209580000000"}, {}):          # 缺字段、压根没有
+            with self.subTest(summary=summary):
+                Fake.summary = summary
+                got = gateway.current()
+                self.assertEqual((got["state"], got.get("remain")), ("stale", None))
+                self.assertIn("认不出来", got["reason"])
+
+    def test_odd_tokens_from_refresh_keep_the_old_ones(self):
+        Fake.valid = (jwt(time.time() + 30), "r1")  # 眼下这一对还有效，但 accessToken 眼看要过期
+        self.sign_in()
+        Fake.refresh_reply = {"accessToken": 123}  # 服务端给的 accessToken 不是字符串，refreshToken 没给
+        self.assertEqual(gateway.current()["state"], "ok")  # 还拿原来的那一对去查，照样查得到
+        self.assertEqual(gateway.read_session(), {"accessToken": Fake.valid[0], "refreshToken": "r1"})
+
+    def test_session_file_is_private(self):
+        self.sign_in()
+        self.assertEqual(stat.S_IMODE(gateway.SESSION.stat().st_mode), 0o600)  # 登录态代表本人的全部管理权限
+        gateway.write_session({"accessToken": "a", "refreshToken": "r", "别的": 1})
+        self.assertEqual(gateway.read_session(), {"accessToken": "a", "refreshToken": "r"})  # 只留这两个
+
+    def test_refresh_takes_what_another_process_already_got(self):
+        self.sign_in(access="a0")  # 手里是旧的
+        fresh = {"accessToken": "a2", "refreshToken": "r2"}
+        gateway.write_session(fresh)  # 等锁的工夫别的进程已经换好、写回去了
+        self.assertEqual(gateway.refresh({"accessToken": "a0", "refreshToken": "r1"}), fresh)
+        self.assertEqual(Fake.seen, [])  # 没去找服务端要第二遍
+
+    def test_two_refreshes_at_once_ask_the_server_once(self):
+        self.sign_in(access=jwt(time.time() + 30))
+        Fake.refresh_delay = 0.3  # 第一个还在换，第二个就来了
+        stale = gateway.read_session()
+        results = []
+
+        def refresh():
+            try:
+                results.append(gateway.refresh(stale))
+            except Exception as e:  # noqa: BLE001  线程里的异常不会自己冒到测试里
+                results.append(e)
+
+        threads = [threading.Thread(target=refresh) for _ in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual(self.paths(), ["/api/v3/user/refresh"])  # 只换了一次，旧的 refreshToken 没被用第二次
+        self.assertEqual(results, [{"accessToken": Fake.valid[0], "refreshToken": "r11"}] * 2)
+        self.assertEqual(gateway.read_session()["refreshToken"], "r11")
+
+    def test_login_reads_clipboard_and_clears_it(self):
+        token = jwt(time.time() + 3600)
+        commands = []
+
+        def fake_run(cmd, **_):
+            commands.append(cmd[0])
+            out = json.dumps({"accessToken": token, "refreshToken": "r9"}) if cmd[0] == "pbpaste" else ""
+            return subprocess.CompletedProcess(cmd, 0, out, "")
+
+        with mock.patch.object(gateway.subprocess, "run", side_effect=fake_run), redirect_stdout(io.StringIO()):
+            gateway.login()
+        self.assertEqual(gateway.read_session(), {"accessToken": token, "refreshToken": "r9"})
+        self.assertEqual(commands, ["pbpaste", "pbcopy"])  # 存好就把剪贴板清掉，登录态不留在里面
+
+    def test_login_refuses_anything_else(self):
+        self.sign_in()
+        before = gateway.SESSION.read_bytes()
+        for raw in ("不是 JSON", '{"accessToken": "a"}', '{"accessToken": "", "refreshToken": "r"}'):
+            with self.subTest(raw=raw), \
+                    mock.patch.object(gateway.subprocess, "run",
+                                      return_value=subprocess.CompletedProcess([], 0, raw, "")):
+                with self.assertRaises(SystemExit):
+                    gateway.login()
+        self.assertEqual(gateway.SESSION.read_bytes(), before)  # 原来的登录态不动
+
+    def test_cli_prints_numbers_or_the_reason(self):
+        def run():
+            out = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")  # main() 要 reconfigure，StringIO 没有
+            code = 0
+            with redirect_stdout(out):
+                try:
+                    gateway.main()
+                except SystemExit as e:
+                    code = e.code
+            out.flush()
+            return code, out.buffer.getvalue().decode()
+
+        self.sign_in()
+        code, text = run()
+        self.assertEqual(code, 0)
+        self.assertRegex(text, r"账面余额  \$239\.25\n已用额度  \$209\.58\n更新于    \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\n$")
+        gateway.SESSION.unlink()
+        self.assertEqual(run(), (1, "还没有登录态\n"))
 
 
 class HttpTests(FakeDataMixin, unittest.TestCase):

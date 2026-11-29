@@ -13,12 +13,12 @@ Last 7 days: 1.92B tokens · code +24,473/-6,506 lines
 入口：
 
 - **签名卡**：全英文的一行标题，内容是近 7 天的 tokens 合计数和代码增删行数，给同事看。
-- **菜单栏图标**（可选）：macOS 菜单栏常驻今日 tokens，右键是只放图表里没有的内容的菜单，见「菜单栏图标」一节。
+- **菜单栏图标**（可选）：macOS 菜单栏常驻今日 tokens，右键是只放图表里没有的内容的菜单，见「菜单栏图标」一节。配好控制台地址并导入登录态后，还能显示 GLM 网关的账面余额和已用额度，见「GLM 网关额度」一节。
 - **图表页**：左键点菜单栏图标弹出来的页面，看各个模型用了多少 token——今日用量、每天乘以模型的柱状图、模型排行，见「图表页」一节。
 
 2026-11-28 之前还有一个对局域网开放的网页面板，内容都并进图表页了，面板去掉了。
 
-> **English**: A macOS menu-bar icon and a one-screen chart of how many tokens you use in ZCode, Codex and Claude Code, broken down by model, plus an optional Feishu (Lark) signature card with your 7-day total. Everything is computed from local files; nothing leaves your Mac except that one line of text. Install with `bash install.sh`.
+> **English**: A macOS menu-bar icon and a one-screen chart of how many tokens you use in ZCode, Codex and Claude Code, broken down by model, plus an optional Feishu (Lark) signature card with your 7-day total. Everything is computed from local files; nothing leaves your Mac except that one line of text — and, if you opt in, read-only requests for your balance on the GLM API gateway's own console. Install with `bash install.sh`.
 
 左键点菜单栏图标，弹出来的就是这张图表页（外观跟随系统，截图是深色）：
 
@@ -40,7 +40,7 @@ bash install.sh --feishu   # 连飞书签名卡一起
 
 - 服务名按用户名生成：`com.<用户名>.coding-usage-card.server` 和 `.feishu`，配置文件在 `~/Library/LaunchAgents/`。
 - 重复运行是安全的，等于按仓库当前的内容把插件脚本和服务配置更新一遍。
-- 卸载用 `bash install.sh --uninstall`。它只卸自己装的东西，`.venv`、`.env`、`logs` 和仓库不动。
+- 卸载用 `bash install.sh --uninstall`。它只卸自己装的东西，`.venv`、`.env`、`logs` 和仓库不动；控制台的登录态文件（`.cache/gateway-session.json`）会一并删掉。
 - 不想被提问加 `--yes`；不想让它自动探测目录，用 `--dir` 和 `--plugin-dir` 指定。
 
 签名卡那一步除了凭证，还要去飞书开放平台配一个应用，逐步的做法见「自己配一张签名卡」。
@@ -89,7 +89,7 @@ flowchart TB
 这张图里有四个设计上的取舍：
 
 1. **签名里的链接只是个触发器。** 飞书不去抓这个网址，卡上的字是本机服务通过长连接主动回给飞书的。所以本机不需要公网地址，也不用把任何端口开到外网。
-2. **数据只在本机读。** 所有数据源都是以只读方式打开的，离开本机的只有回给飞书的那一行标题。
+2. **数据只在本机读。** 所有数据源都是以只读方式打开的，离开本机的只有回给飞书的那一行标题。网关额度是唯一的例外，而且要配了登录态才会发生：`gateway.py` 拿登录态去请求控制台的接口，只读，请求里除了登录态不带别的数据，见「GLM 网关额度」。
 3. **两个进程，一份代码。** `feishu_link_preview.py` 直接 `import server`，复用它的 `get_data()`。但两个进程各持有一份 60 秒缓存，改了代码两个都要重启。代码增删行数是例外，它缓存半小时并落在文件里，两个进程共用。
 4. **图表服务只听本机。** 端口 8787 只绑定 `127.0.0.1`，别的机器连不上。菜单栏图标自己算数，不经过这个服务，所以它停了只影响左键弹出的图表页，签名卡和图标上的数字都不受影响。
 
@@ -354,10 +354,10 @@ u["models"]["GLM-5.4"]["ZCode"]["2026-11-26"]  # 同一种结构，多一层工�
 
 ## 菜单栏图标
 
-`menubar.py` 配合 SwiftBar 使用，直接 `import server` 复用采集逻辑。菜单栏常驻今日 tokens，是 ZCode、Codex、Claude Code 三个的合计。
+`menubar.py` 配合 SwiftBar 使用，直接 `import server` 复用采集逻辑。菜单栏常驻今日 tokens，是 ZCode、Codex、Claude Code 三个的合计；配了网关额度时，后面再跟账面余额（见「GLM 网关额度」）。
 
 - **左键点图标**：直接弹出图表页，不用先开菜单再点一行。
-- **右键点图标**：出菜单，只放图表里没有的内容——今天最费 token 的会话（只有 ZCode，取会话标题）、代码行数，以及在浏览器里打开图表和刷新的入口。今日、近 7 天、按天、按模型这些图表里都有了，菜单里不再重复一遍。
+- **右键点图标**：出菜单，只放图表里没有的内容——今天最费 token 的会话（只有 ZCode，取会话标题）、代码行数，以及在浏览器里打开图表和刷新的入口；配了网关额度时，还有 GLM 网关的账面余额和已用额度。今日、近 7 天、按天、按模型这些图表里都有了，菜单里不再重复一遍。
 
 左键出图表靠的是 SwiftBar 的两样东西。一是 `webview` 参数：一行里带 `href=` 和 `webview=true`，点了不跳去浏览器，而是由 SwiftBar 在图标下方弹出一张网页浮层，`webvieww`、`webviewh` 设宽高。二是 SwiftBar 2.1.1 的行为（读它的源码 `MenuBarItem.swift` 里的 `barItemClicked` 确认过）：左键点图标时执行的是标题行上的动作，标题行没有动作才打开菜单；右键总是打开菜单。所以 `href` 和 `webview` 要写在第一行，也就是图标自己那一行：
 
@@ -389,6 +389,46 @@ u["models"]["GLM-5.4"]["ZCode"]["2026-11-26"]  # 同一种结构，多一层工�
 
 直接运行 `.venv/bin/python -B menubar.py` 可以预览给 SwiftBar 的内容：第一行是图标，`---` 之后是右键菜单。
 
+## GLM 网关额度
+
+可选。把 GLM 网关控制台首页上的「账面余额」和「已用额度」挪到闪电图标上：标题变成 `⚡ 454.4M · $239.25`，右键菜单多一段「GLM 网关额度」，两行数，点「打开控制台」跳到控制台。账面余额低于 $50 时图标和那一行变红，提醒该申请额度了。不配它，图标和以前一模一样。
+
+用起来要两样东西：控制台和登录服务的地址，还有一份登录态。
+
+**地址**写在仓库目录的 `.env` 里（没有这个文件就照 `.env.example` 建一个），每个平台都不一样，所以仓库里不写：
+
+| 键 | 填什么 |
+|---|---|
+| `GATEWAY_URL` | 控制台首页所在的主机，就是浏览器地址栏里 `/<组名>/dashboard` 前面那一段 |
+| `GATEWAY_MANAGEMENT_URL` | 登录服务的主机。换登录态的接口在它上面，不在控制台那台。登录控制台时，开发者工具 Network 里那条 `api/v4/user/login` 请求去的就是它 |
+
+两项都填完整的 `http(s)://` 地址，末尾不带斜杠。
+
+**登录态**要手动从浏览器里交出来一次。数和控制台是同一个接口出来的（`POST /api/v1/usage/quota-summary`），所以两边一样，最多差一次刷新的 5 分钟。这个管理接口只认控制台登录后签发的登录态，推理用的 `sk-` 密钥不行（它只验登录态的签名，不认 `sk-` 密钥，控制台的使用文档也是这么写的）：
+
+1. 浏览器开一个**无痕窗口**，打开控制台首页，用飞书登录。
+2. 在那一页的开发者工具 Console（⌥⌘J）里执行，它把登录态复制到剪贴板：
+   ```js
+   copy(JSON.stringify({accessToken: localStorage.accessToken, refreshToken: localStorage.refreshToken}))
+   ```
+3. 回终端运行 `.venv/bin/python gateway.py --login`。它读剪贴板，把登录态存进 `.cache/gateway-session.json`（权限 600，`.cache` 不进 git），然后清空剪贴板。
+4. 关掉无痕窗口。等下一次刷新（最长 5 分钟），或者在菜单里点「刷新」。
+
+之后不用管。两个令牌的时限（2026-11-29 实测）：`accessToken` 登录后 24 小时过期；`refreshToken` 要到 `accessToken` 过期前半小时才生效，到登录后 30 天过期。所以脚本一天换一次：`accessToken` 快过期时，`gateway.py` 拿 `refreshToken` 向登录服务换一对新的写回文件。没到生效时间它不去换，免得白吃一个“被拒”。`gateway.py --login` 自己不碰网络。
+
+脚本跟着图标每 5 分钟查一次，这次没拿到（断网、超时、接口出错）就显示上一次的数并整段变灰，括号里写原因。
+
+两件事要知道：
+
+- **30 天要重新导入一次。** `refreshToken` 登录后 30 天到期。到期后菜单里那一段变成红色的「登录态失效，按 README 重新登录」，照上面四步再来一遍。换令牌时服务端给的新 `refreshToken` 会不会把这 30 天往后延，写这段话时还没到第一次换，没法验证；会的话这条就不成立。
+- **换令牌要连得上登录服务。** 登录服务一般是内网地址，和网关不是同一台主机。连不上时 `accessToken` 到期了也换不了，这一段变灰、写着「连不上登录服务」，显示的是上一次的数；回到那个网络里，下一次刷新就换上了，不用重新导入。
+
+要用无痕窗口单独登录，是为了让脚本和自己平时用的浏览器各拿一份登录态：脚本每天换令牌时动的是它自己这一份，浏览器那份不受影响。两处共用一份行不行，没有试过。
+
+登录态在管理接口那里代表你本人的全部权限（能建令牌、申请和审批额度），所以：它只存在本机那个 600 的文件里，只发给 `.env` 里填的这两个主机（控制台查额度，登录服务换登录态），不进 git，别拷给别人。`gateway.py` 只会调这两个接口，路径都是它自己写死的。不想要这个功能了，删掉 `.cache/gateway-session.json` 就行。
+
+余额在 `$50` 以下算不足，这个数是 `gateway.py` 里的 `LOW_BALANCE`。组名（地址里的 `default`）是 `GROUP`，换组了要改它，额度是按组算的。
+
 ## 运行与维护
 
 运行环境是 macOS，Python 3.9 以上。图表页和菜单栏图标只用标准库；唯一的第三方依赖是飞书 SDK `lark-oapi`，只有签名卡用到。
@@ -419,6 +459,9 @@ launchctl list | grep coding-usage-card
 # 本地试跑：飞书回调最后返回的那一行
 .venv/bin/python -B -c "import feishu_link_preview as p; print(p.on_url_preview(None).inline.i18n_title['zh_cn'])"
 
+# 本地试跑：控制台的账面余额和已用额度（要先按「GLM 网关额度」导入登录态；拿不到时退出码是 1）
+.venv/bin/python -B gateway.py
+
 # 单独看 Codex 近 7 天按天的数
 .venv/bin/python -B -c "import server; print(server.codex_daily(7))"
 
@@ -435,7 +478,7 @@ launchctl list | grep coding-usage-card
 # 按模型：近 30 天各模型多少 token（M），从多到少
 .venv/bin/python -B -c "import server; u = server.usage_daily(); print(sorted(((round(sum(sum(r[1:]) for t in m.values() for r in t.values()) / 1e6, 1), k) for k, m in u['models'].items()), reverse=True))"
 
-# 跑测试：三个来源的读法、按天按模型的汇总、签名卡标题、菜单栏输出、网页路由
+# 跑测试：三个来源的读法、按天按模型的汇总、签名卡标题、菜单栏输出、网关额度、网页路由
 .venv/bin/python -B -m unittest discover -s tests -v
 
 # 看哪些仓库会被统计
@@ -486,6 +529,7 @@ coding-usage-card/
 ├── server.py                # 采集数据 + 图表页的服务（只监听本机）
 ├── feishu_link_preview.py   # 飞书链接预览回调
 ├── menubar.py               # 菜单栏图标的数据脚本，配合 SwiftBar 使用
+├── gateway.py               # 控制台的账面余额和已用额度，给菜单栏图标用（可选）
 ├── chart.html               # 图表页，左键点菜单栏图标时显示，看各个模型的用量
 ├── static/
 │   └── echarts.min.js       # Apache ECharts 6.1.0，画图用的开源库，不联网取
@@ -495,17 +539,17 @@ coding-usage-card/
 │   └── test_usage.py        # 回归测试，用现造的临时数据，不读本机真实的用量
 ├── install.sh               # 一键安装：建环境、生成插件脚本和 launchd 配置
 ├── requirements.txt         # 飞书 SDK，只有签名卡用到
-├── .env.example             # .env 的样例，两项凭证
+├── .env.example             # .env 的样例：两项飞书凭证、控制台和登录服务的地址
 ├── README.md
 ├── LICENSE                  # MIT
 ├── .github/workflows/       # 推送和 PR 时在 macOS 上自动跑测试
-├── .env                     # 飞书应用凭证，只放本机，不进 git
+├── .env                     # 飞书应用凭证、控制台和登录服务的地址，只放本机，不进 git
 ├── .gitignore
 ├── .venv/                   # Python 3.9 虚拟环境
 ├── logs/
 │   ├── server.log
 │   └── preview.log          # 长连接日志，以及每次回调的查看者和返回的标题
-└── .cache/                  # 代码增删行数的缓存，半小时重算一次
+└── .cache/                  # 代码增删行数的缓存，半小时重算一次；网关额度的登录态和上一次拿到的数
 ```
 
 ## 排查
@@ -521,6 +565,10 @@ coding-usage-card/
 | 左键点闪电图标出来的是菜单，不是图表 | 左键执行标题行的动作是 SwiftBar 2.1.1 的行为，版本更老的话不一定有。升级 SwiftBar，或者用右键菜单里的“在浏览器里打开图表” |
 | 改了图表页，点开浮层还是旧的 | 正常会自己重新加载。实在不行只能重启 SwiftBar，有两个坑。一是不要用停用再启用插件来重建图标：SwiftBar 2.1.1 停用插件时不会把图标从菜单栏摘掉，再启用就多出一个闪电图标（2026-11-28 踩过，只能靠重启清掉）。二是不要用 `open -a SwiftBar` 启动它：对已经在运行的它，这等于让它“重新打开”，在 macOS 26 上会弹一个“SwiftBar 已在运行”的说明窗口并抢焦点。稳妥的做法是先 `osascript -e 'quit app "SwiftBar"'`，等它退出，再写一个临时 plist（`ProgramArguments` 指向 `/Applications/SwiftBar.app/Contents/MacOS/SwiftBar`，加 `RunAtLoad`），`launchctl bootstrap gui/$(id -u) <这个 plist>`。这样启动不会弹窗 |
 | 近 7 天合计突然少一截 | 可能是 Codex 或 Claude Code 那部分变成了 0。分别跑 `codex_daily(7)` 和 `claude_daily(7)` 看结果 |
+| 菜单里没有「GLM 网关额度」 | `.env` 里没填 `GATEWAY_URL`、`GATEWAY_MANAGEMENT_URL`，或者还没导入登录态，见「GLM 网关额度」。配好后最长等 5 分钟，或者在菜单里点「刷新」 |
+| 「GLM 网关额度」整段变灰，写着没拿到新的 | 这次请求没成功，括号里是原因。连不上控制台：断网或超时。连不上登录服务：不在公司网络里，`accessToken` 又正好到期了，回到网络里会自己好。接口返回了别的状态码：一直这样就跑 `.venv/bin/python -B gateway.py` 看完整输出。变灰时显示的是上一次的数，下一次刷新会再试 |
+| 「GLM 网关额度」变红，写着登录态失效 | 登录后满 30 天了，或者 `refreshToken` 被服务端拒了。照「GLM 网关额度」的四步重新导入 |
+| 图标上的余额和控制台首页对不上 | 图标最多旧 5 分钟。跑 `.venv/bin/python -B gateway.py` 现查一次，和首页比 |
 | 改完代码还是老样子 | 改的如果是 `server.py`，两个进程都要重启 |
 | 改名或移动目录后服务起不来 | plist 里写的是绝对路径，不会自己跟着变。改完 plist 要注销再重新登记，见上面的命令 |
 
@@ -533,7 +581,8 @@ coding-usage-card/
 - **服务只听本机，没有鉴权。** 端口 8787 只绑定 `127.0.0.1`，别的机器连不上。以后要是改回对外监听，得先加上鉴权。
 - **模型按记录里的名字原样显示。** 只有大小写不同的会并成一个；同一个模型的不同写法（比如 Claude Code 的 `claude-sonnet-5[1m]` 和 `claude-sonnet-5-5`）算两个。没有模型名的记在 `(未知)` 下，用量为 0 的不显示。
 - **浮层大小是写死的。** `menubar.py` 的 `CHART` 里设的是 1280×792，其中网页占 1280×760，没有按屏幕大小自适应。
-- **有几样不该提交到 git。** `.env` 是应用密钥；`logs/` 里有查看者的 open_id 和长连接地址参数；`.venv/` 是整个虚拟环境。
+- **网关额度依赖控制台的内部接口。** 查额度的接口、换登录态的接口和它所在的主机、金额单位（十亿分之一美元）、令牌的时限，都是从控制台页面的前端代码和实际请求里摸出来的（2026-11-29），没有正式的接口文档背书。控制台升级后要是变了，这一段会变灰、写着原因（金额认不出来时不会显示错数）；图标上的其他数字不经过它，不受影响。
+- **有几样不该提交到 git。** `.env` 是应用密钥和控制台的内网地址；`logs/` 里有查看者的 open_id 和长连接地址参数；`.venv/` 是整个虚拟环境；`.cache/gateway-session.json` 是控制台的登录态，在管理接口那里代表本人的一切权限。
 
 ## 参与
 
@@ -565,3 +614,4 @@ coding-usage-card/
 | 2026-11-28 | 签名卡的算法和图表页统一：`collect()` 不再单独写一套只有 ZCode 的按天查询，三个工具都走同一套按天采集再相加；代码行数抽成 `week_code()`，签名卡和图标共用 |
 | 2026-11-28 | 新增 `install.sh`：建环境、生成 SwiftBar 插件脚本和 launchd 配置，签名卡可选；服务名改成按用户名生成。README 去掉作者机器上的路径和内网域名，加英文简介 |
 | 2026-11-29 | 菜单栏图标的今日数改成优先取图表服务的缓存（`/data.json`），和页面严格同一个数；服务没起再退回本地现算，菜单里的“更新于”也跟着取数据真实的计算时刻。插件改名 `ai-usage.5m.sh`，刷新间隔 20 分钟 → 5 分钟——之前数字最多旧 20 分钟，跑得多的日子和图表页差得像口径不一致 |
+| 2026-11-29 | 闪电图标加上 GLM 网关的账面余额和已用额度（可选）：新增 `gateway.py`，拿控制台的登录态去查 `quota-summary`，accessToken（24 小时）过期前自动向登录服务换新的，拿不到时用上一次的数。控制台和登录服务的地址放 `.env`，登录态从浏览器拷进 `.cache/`，都不进 git；不配就不显示，图标和以前一样 |
