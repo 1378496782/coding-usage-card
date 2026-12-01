@@ -59,6 +59,14 @@ h2.gap { margin-top: 10px; }
 .tr { flex: 1; height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
 .tr b { display: block; height: 100%; border-radius: 4px; }
 .sub { color: var(--muted); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+/* 几个工具都用过的模型：次数后面每个工具一个色点，颜色和工具图例一致，各占多少写在行的悬停提示里 */
+.sub i { display: inline-block; width: 7px; height: 7px; border-radius: 2px; margin-left: 4px; vertical-align: middle; }
+/* 页面自己画的悬停提示（脚本末尾）：SwiftBar 浮层里的网页不弹系统自带的 title 提示 */
+.tip { position: fixed; left: 0; top: 0; z-index: 10; max-width: 440px; padding: 5px 9px; border-radius: 7px;
+       border: 1px solid var(--line); background: var(--card); box-shadow: 0 6px 20px rgba(0, 0, 0, .18);
+       color: var(--text); font-size: 11px; line-height: 1.45; white-space: normal;
+       pointer-events: none; opacity: 0; }
+.tip.on { opacity: 1; }
 /* 今日那一栏 */
 .today > * { flex: none; }
 .big { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
@@ -125,9 +133,14 @@ h2.gap { margin-top: 10px; }
 // stale 为真表示这是服务器上一次算好的数，后台正在重算：先画出来，过一会儿再取一次
 // quota 是 GLM 网关控制台的额度（美元，累计数），和上面按天算的 token 不是一个口径
 const EMPTY = [0, 0, 0, 0, 0];
-const PALETTE = ["#38bdf8", "#f59e0b", "#34d399", "#a78bfa", "#f472b6",
-                 "#facc15", "#fb7185", "#a3e635"];
 const TOOL_COLOR = { "ZCode": "#38bdf8", "Codex": "#a78bfa", "Claude Code": "#f59e0b" };
+// 模型的颜色跟着用它最多的那个工具走：蓝的是 ZCode 里用的，紫的是 Codex，黄的是 Claude Code。
+// 同一个工具下的几个模型用这个色的深浅分开，按用量从多到少往下取，第一个就是工具自己的颜色
+const TOOL_SHADES = {
+  "ZCode":       ["#38bdf8", "#0284c7", "#7dd3fc", "#075985", "#0ea5e9", "#bae6fd"],
+  "Codex":       ["#a78bfa", "#7c3aed", "#c4b5fd", "#5b21b6", "#8b5cf6", "#ddd6fe"],
+  "Claude Code": ["#f59e0b", "#b45309", "#fcd34d", "#92400e", "#d97706", "#fde68a"],
+};
 const CAT_COLOR = ["#34d399", "#3b82f6", "#facc15", "#f472b6"];  // 非缓存输入、缓存读、缓存写、输出
 const CAT_NAME = ["非缓存输入", "缓存读", "缓存写", "输出"];
 const OTHER_COLOR = "#94a3b8";
@@ -168,6 +181,12 @@ function toolsOfModel(name, dates) {
     .filter(x => total(x.r) > 0)
     .sort((a, b) => total(b.r) - total(a.r));
 }
+// 一个模型在这段时间里分别是哪些工具用的、各占多少（从多到少）。只用了一个工具时返回 null
+function toolSplit(name, dates) {
+  const byTool = toolsOfModel(name, dates);
+  const sum = byTool.reduce((s, x) => s + total(x.r), 0);
+  return byTool.length > 1 ? byTool.map(x => ({ tool: x.tool, share: pct(total(x.r), sum) })) : null;
+}
 // 一个工具在这段时间里用过哪些模型，从多到少
 function modelsOfTool(tool, dates) {
   return Object.keys(state.data.models || {})
@@ -194,14 +213,26 @@ function keysIn(mode, dates) {
               .filter(k => total(k.r) > 0)
               .sort((a, b) => total(b.r) - total(a.r));
 }
-function colorOf(key, index) {
+function colorOf(key, colors) {
   if (key.name === OTHER) return OTHER_COLOR;
-  return key.mode === "tool" ? TOOL_COLOR[key.name] : PALETTE[index % PALETTE.length];
+  return key.mode === "tool" ? TOOL_COLOR[key.name] || OTHER_COLOR : colors.get(key.name);
 }
-// 模型的颜色跟着它在所选区间里的名次走，页面上几处用到的地方颜色一致
+// 模型的颜色跟着所选区间里用它最多的那个工具走（TOOL_SHADES），页面上几处用到的地方颜色一致。
+// 名次在 MAX_SERIES 以外的模型在主图里并进了「其他」，颜色也一样用灰的
 function colorMap(dates) {
-  return new Map(keysIn("model", dates).map((k, i) =>
-    [k.name, i < MAX_SERIES ? PALETTE[i % PALETTE.length] : OTHER_COLOR]));
+  const ranked = keysIn("model", dates);
+  const colors = new Map(ranked.slice(MAX_SERIES).map(k => [k.name, OTHER_COLOR]));
+  // 主图里画的这几个，算在用它最多的那个工具名下，v 是在那个工具上的用量
+  const shown = ranked.slice(0, MAX_SERIES).map(k => {
+    const top = toolsOfModel(k.name, dates)[0];  // 进了排行的都有用量，用它的工具至少有一个
+    return { name: k.name, tool: top.tool, v: total(top.r) };
+  });
+  for (const tool of state.data.tools) {
+    const shades = TOOL_SHADES[tool] || [OTHER_COLOR];
+    shown.filter(x => x.tool === tool).sort((a, b) => b.v - a.v)
+         .forEach((x, i) => colors.set(x.name, shades[i % shades.length]));
+  }
+  return colors;
 }
 function windowDates() { return state.data.days.slice(-state.days); }
 function today() { return state.data.days[state.data.days.length - 1]; }
@@ -239,9 +270,10 @@ function mainOption(dates, keys) {
   const shown = keys.slice(0, MAX_SERIES);
   const rest = keys.slice(MAX_SERIES);
   const labels = dates.map(d => d === last ? "今天" : d.slice(5));
-  const series = shown.map((k, i) => ({
+  const colors = colorMap(dates);
+  const series = shown.map(k => ({
     name: k.name, type: "bar", stack: "total", barMaxWidth: 56,
-    itemStyle: { color: colorOf(k, i) },
+    itemStyle: { color: colorOf(k, colors) },
     data: dates.map(d => total(rowOf(k, d))),
   }));
   if (rest.length) {
@@ -282,13 +314,17 @@ function mainOption(dates, keys) {
   };
 }
 
-// 排行里的一行：上面是名字和数，下面是条和小字。width 是条的长短（百分比）
-function rankRow(name, color, width, r, share, sub) {
-  return `<div class="rk" title="${name} · ${fmt(total(r))} tokens">
+// 排行里的一行：上面是名字和数，下面是条和小字。width 是条的长短（百分比）。
+// split 是这个模型分别被哪些工具用了、各占多少（toolSplit 的结果）：几个工具都用过的，次数后面
+// 每个工具一个色点，各占多少写进悬停提示（data-tip，页面自己画的那种）。占比写在条旁边的话，条会被挤得只剩一小截
+function rankRow(name, color, width, r, share, sub, split) {
+  const tip = (split || []).map(x => `${x.tool} ${x.share}`).join(" + ");
+  const dots = (split || []).map(x => `<i style="background:${TOOL_COLOR[x.tool] || OTHER_COLOR}"></i>`).join("");
+  return `<div class="rk" data-tip="${name} · ${fmt(total(r))} tokens${tip ? " · " + tip : ""}">
     <div class="l1"><span class="nm"><i style="background:${color}"></i><span>${name}</span></span>
     <span class="vl"><b>${fmt(total(r))}</b> <span class="muted">${share}</span></span></div>
     <div class="l2"><span class="tr"><b style="width:${width}%;background:${color}"></b></span>
-    <span class="sub">${sub}</span></div>
+    <span class="sub">${sub}${dots}</span></div>
   </div>`;
 }
 
@@ -312,18 +348,10 @@ function rankList(dates, keys) {
      <span class="vl"><b>${fmt(x.v)}</b> <span class="muted">${pct(x.v, total(rows.find(k => k.name === tool).r))}</span></span></div>`).join("");
   document.getElementById("rank").innerHTML = rows.map((k, i) => {
     const v = total(k.r);
-    let sub;
-    if (k.other) {
-      sub = `其余 ${k.count} 个${word} · ${int(k.r[0])} 次`;
-    } else if (k.mode === "model") {
-      const byTool = toolsOfModel(k.name, dates);
-      // 只有一个工具用时只写次数；几个工具都用了，标出各占多少
-      sub = `${int(k.r[0])} 次` + (byTool.length > 1
-        ? " · " + byTool.map(x => `${x.tool} ${pct(total(x.r), v)}`).join(" + ") : "");
-    } else {
-      sub = `${int(k.r[0])} 次`;
-    }
-    return rankRow(k.name, colorOf(k, i), (100 * v / top).toFixed(1), k.r, pct(v, grand), sub)
+    const sub = k.other ? `其余 ${k.count} 个${word} · ${int(k.r[0])} 次` : `${int(k.r[0])} 次`;
+    // 只有一个工具用时只写次数；几个工具都用了，次数后面加色点，各占多少在悬停提示里
+    const split = !k.other && k.mode === "model" ? toolSplit(k.name, dates) : null;
+    return rankRow(k.name, colorOf(k, colors), (100 * v / top).toFixed(1), k.r, pct(v, grand), sub, split)
          + (k.mode === "tool" ? nested(k.name) : "");
   }).join("");
 }
@@ -362,13 +390,9 @@ function todayCard(dates) {
   const other = rest.reduce((s, k) => add(s, k.r), EMPTY);
   const colors = colorMap(dates);
   const top = total(models[0].r) || 1;  // 条的长短按今天第一名算
-  const rows = shown.map(k => {
-    const byTool = toolsOfModel(k.name, [t]);
-    const sub = `${int(k.r[0])} 次` + (byTool.length > 1
-      ? " · " + byTool.map(x => `${x.tool} ${pct(total(x.r), total(k.r))}`).join(" + ") : "");
-    return rankRow(k.name, colors.get(k.name) || OTHER_COLOR, (100 * total(k.r) / top).toFixed(1),
-                   k.r, pct(total(k.r), sum), sub);
-  });
+  const rows = shown.map(k =>
+    rankRow(k.name, colors.get(k.name) || OTHER_COLOR, (100 * total(k.r) / top).toFixed(1),
+            k.r, pct(total(k.r), sum), `${int(k.r[0])} 次`, toolSplit(k.name, [t])));
   if (rest.length) {
     rows.push(rankRow(OTHER, OTHER_COLOR, (100 * total(other) / top).toFixed(1), other,
                       pct(total(other), sum), `其余 ${rest.length} 个模型 · ${int(other[0])} 次`));
@@ -393,11 +417,11 @@ function quotaSpan() {
   const q = state.data.quota;
   if (!q) return "";
   if (q.state !== "ok") {
-    return `<span class="spacer"></span><span class="quota warn" title="${q.reason || ""}">GLM 网关额度 · 登录态失效</span>`;
+    return `<span class="spacer"></span><span class="quota warn" data-tip="${q.reason || ""}">GLM 网关额度 · 登录态失效</span>`;
   }
   const age = Date.now() - Date.parse(q.updated.replace(" ", "T") + "+08:00");  // 服务器给的是北京时间
   const when = age > 10 * 60000 ? `（${q.updated.slice(11, 16)} 的数）` : "";
-  return `<span class="spacer"></span><span class="quota" title="GLM 网关控制台的额度，更新于 ${q.updated}">` +
+  return `<span class="spacer"></span><span class="quota" data-tip="GLM 网关控制台的额度，更新于 ${q.updated}">` +
          `<span>GLM 网关额度 · 已用<b>${money(q.used)}</b></span>` +
          `<span class="muted">账面余额 ${money(q.remain)}${when}</span></span>`;
 }
@@ -445,6 +469,31 @@ for (const [id, key] of [["range", "days"], ["mode", "mode"]]) {
     render();
   });
 }
+// SwiftBar 浮层里的网页不弹系统自带的悬停提示（title），要提示的文字放在 data-tip 里，页面自己画一个。
+// 跟着鼠标走；挪到别的元素上、离开页面或者列表一滚动就收起
+const tip = document.createElement("div");
+tip.className = "tip";
+document.body.appendChild(tip);
+let tipFor = null;  // 现在提示的是哪个元素
+function placeTip(x, y) {  // 默认在鼠标右下，右边或下面放不下就挪进来。用 transform 挪位置：改 left 的话宽度会被挤窄
+  const w = tip.offsetWidth, h = tip.offsetHeight;
+  const left = Math.max(8, Math.min(x + 14, innerWidth - w - 8));
+  const top = y + 16 + h > innerHeight ? y - h - 10 : y + 16;
+  tip.style.transform = `translate(${left}px, ${top}px)`;
+}
+document.addEventListener("mouseover", e => {
+  const el = e.target.closest?.("[data-tip]");  // 在一行的子元素之间挪时，找到的还是这一行
+  const on = el?.dataset.tip ? el : null;
+  if (on === tipFor) return;
+  tipFor = on;
+  tip.textContent = on ? on.dataset.tip : "";
+  tip.classList.toggle("on", !!on);
+  if (on) placeTip(e.clientX, e.clientY);
+});
+document.addEventListener("mousemove", e => { if (tipFor) placeTip(e.clientX, e.clientY); });
+const hideTip = () => { tipFor = null; tip.classList.remove("on"); };
+document.addEventListener("mouseleave", hideTip);
+document.addEventListener("scroll", hideTip, true);  // 两个列表各自滚动，scroll 不冒泡，在捕获阶段听
 // 图的大小取自容器。页面刚加载时合计、标题这些文字还没填进来，容器比最后的高；
 // 浮层的尺寸也可能在加载完之后才定下来。所以容器尺寸一变，就让图重新量一遍再重画
 let redrawQueued = false;
