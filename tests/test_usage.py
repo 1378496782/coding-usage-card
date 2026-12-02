@@ -592,14 +592,26 @@ Fake = types.SimpleNamespace(  # 假平台的共享状态，下面两台假主�
     issued=10,  # 发出去的第几对，只用来起名
     reject_quota=False,  # 为真时额度接口对谁都回 401
     summary=None,  # 不为空时额度接口原样返回它
+    today=None,  # 不为空时按天用量接口原样返回它
+    today_fail=0,  # 不为 0 时按天用量接口回这个状态码
     refresh_reply=None,  # 不为空时换登录态接口回它，不给正常的那一对
     refresh_delay=0)  # 换登录态前先睡这么久，测锁用
 
+# 按天用量接口正常的回答：今天这一桶用了 $12.34
+TODAY = {"points": [{"time": "2026-11-30T16:00:00+00:00", "usedQuota": "12340000000", "requestCount": "372"}]}
+
+
+def timeseries_body():
+    """gateway 查今天的用量时发的请求体：今天这个自然日（北京时间），止于明天 0 点、不含在内"""
+    start, end = gateway.today_range()
+    return {"filter": {"groups": ["default"], "start": start, "end": end},
+            "bucket": "UsageBucketDay", "groupBy": "UsageDimensionUnset"}
+
 
 class FakePlatform(http.server.BaseHTTPRequestHandler):
-    """假的 GLM 平台，只会两个 POST：换登录态、查额度
+    """假的 GLM 平台，只会三个 POST：换登录态、查额度、查按天的用量
 
-    真的平台是两台主机：额度接口在控制台（网关）那台，换登录态在登录服务那台。
+    真的平台是两台主机：额度和用量接口在控制台（网关）那台，换登录态在登录服务那台。
     这里相应起两个端口，各答各的（见子类的 allowed），请求发错
     机器回 404，所以两个基地址写反了会在这里露馅（2026-11-29 真踩过）。状态都在 Fake 里：
     每换一次发一对新的 refreshToken，旧的作废。
@@ -630,6 +642,13 @@ class FakePlatform(http.server.BaseHTTPRequestHandler):
                     "remain": "239250000000", "totalRecharged": "449000000000", "totalUsed": "209580000000"}})
             else:
                 self.reply(401, {"error": "Invalid signature"})
+        elif self.path == "/api/v1/usage/timeseries":
+            if Fake.today_fail:
+                self.reply(Fake.today_fail, {"error": "boom"})
+            elif token == Fake.valid[0] and not Fake.reject_quota:
+                self.reply(200, TODAY if Fake.today is None else Fake.today)
+            else:
+                self.reply(401, {"error": "Invalid signature"})
 
     def reply(self, status, data):
         payload = json.dumps(data).encode()
@@ -648,7 +667,7 @@ class FakeLoginApi(FakePlatform):
 
 
 class FakeQuotaApi(FakePlatform):
-    allowed = ("/api/v1/usage/quota-summary",)
+    allowed = ("/api/v1/usage/quota-summary", "/api/v1/usage/timeseries")
 
 
 class GatewayTests(unittest.TestCase):
@@ -665,6 +684,7 @@ class GatewayTests(unittest.TestCase):
             self.addCleanup(srv.server_close)
             self.addCleanup(srv.shutdown)
         for name, value in (("seen", []), ("issued", 10), ("reject_quota", False), ("summary", None),
+                            ("today", None), ("today_fail", 0),
                             ("refresh_reply", None), ("refresh_delay", 0),
                             ("valid", (jwt(time.time() + 3600), "r1"))):
             setattr(Fake, name, value)
@@ -692,14 +712,60 @@ class GatewayTests(unittest.TestCase):
             sock.bind(("127.0.0.1", 0))
             return sock.getsockname()[1]
 
-    def test_quota_reads_both_amounts(self):
+    def test_quota_reads_both_amounts_and_todays_spend(self):
         self.sign_in()
         got = gateway.current()
-        self.assertEqual(got, {"state": "ok", "remain": 239.25, "used": 209.58, "updated": got["updated"]})
-        self.assertEqual(Fake.seen, [("/api/v1/usage/quota-summary", f"Bearer {Fake.valid[0]}",
-                                             {"group": "default"})])
+        self.assertEqual(got, {"state": "ok", "remain": 239.25, "used": 209.58, "today_used": 12.34,
+                               "updated": got["updated"]})
+        self.assertEqual([(p, a) for p, a, _ in Fake.seen], [
+            ("/api/v1/usage/quota-summary", f"Bearer {Fake.valid[0]}"),
+            ("/api/v1/usage/timeseries", f"Bearer {Fake.valid[0]}")])  # 同一个令牌，接着问今天的用量
+        self.assertEqual(Fake.seen[0][2], {"group": "default"})
+        self.assertEqual(Fake.seen[1][2], timeseries_body())
         # 拿到的数记进缓存（不含 state），断网时顶着用
-        self.assertEqual(gateway.read_cache(), {key: got[key] for key in ("remain", "used", "updated")})
+        self.assertEqual(gateway.read_cache(), {key: got[key] for key in ("remain", "used", "today_used", "updated")})
+
+    def test_today_is_the_beijing_calendar_day(self):
+        # 和图表页一个口径：按北京时间归天。止是明天 0 点，不含在内，控制台前端也是这么算的
+        midnight = datetime.datetime(2026, 12, 1, tzinfo=BJ)  # 北京时间 12-01 的 0 点
+        self.assertEqual(gateway.today_range(midnight.timestamp() - 1),
+                         ("2026-11-30T00:00:00+08:00", "2026-12-01T00:00:00+08:00"))  # 前一秒还是昨天
+        self.assertEqual(gateway.today_range(midnight.timestamp()),
+                         ("2026-12-01T00:00:00+08:00", "2026-12-02T00:00:00+08:00"))
+        start, end = gateway.today_range()  # 不给时刻就是此刻所在的这一天
+        self.assertEqual((datetime.datetime.fromisoformat(start).astimezone(BJ).strftime("%Y-%m-%d"),
+                          datetime.datetime.fromisoformat(end).astimezone(BJ).strftime("%Y-%m-%d")),
+                         (day(0), day(-1)))
+
+    def test_todays_spend_is_the_day_bucket_sum(self):
+        self.sign_in()
+        Fake.today = {"points": [{"usedQuota": "1000000000"}, {"usedQuota": "250000000"}]}
+        self.assertEqual(gateway.current()["today_used"], 1.25)
+        Fake.today = {"points": []}  # 今天还没用过
+        self.assertEqual(gateway.current()["today_used"], 0)
+
+    def test_todays_spend_failing_does_not_hide_the_balance(self):
+        # 余额已经拿到了才去问今天，它只是附加的：接口变了、超时、内容认不出来，都只是今天这个数
+        # 不显示（None），不能让余额和已用额度跟着变灰，更不能把认不出来的数当成 0 美元显示出去
+        self.sign_in()
+        for reply, fail in ((None, 500), (None, 404),
+                            ({"points": [{"usedQuota": "1.5"}]}, 0),   # 不是十亿分之一美元
+                            ({"points": [{"usedQuota": 1.5}]}, 0),     # 小数：int() 会截成 1，当成 $0.01 就错了
+                            ({"points": [{"usedQuota": None}]}, 0),    # 缺数
+                            ({"points": [{"usedQuota": "100"}, 1.5]}, 0),  # 一桶认不出来，整个数就不用
+                            ({"points": "x"}, 0), ({}, 0)):
+            with self.subTest(reply=reply, fail=fail):
+                Fake.today, Fake.today_fail = reply, fail
+                got = gateway.current()
+                self.assertEqual((got["state"], got["remain"], got["used"], got["today_used"]),
+                                 ("ok", 239.25, 209.58, None))
+                self.assertEqual(gateway.read_cache()["today_used"], None)
+
+    def test_old_cache_without_todays_spend_still_works(self):
+        # 加「今日已用」之前写的缓存没有这一项，照常读出来，今天这个数是 None
+        gateway.CACHE.write_text(json.dumps({"remain": 1.5, "used": 2.5, "updated": "2026-11-29 22:50:50"}))
+        self.assertEqual(gateway.read_cache(), {"remain": 1.5, "used": 2.5, "updated": "2026-11-29 22:50:50",
+                                                "today_used": None})
 
     def test_expiring_token_is_refreshed_before_use(self):
         self.sign_in(access=jwt(time.time() + 30))  # 还有半分钟就过期
@@ -707,7 +773,8 @@ class GatewayTests(unittest.TestCase):
         self.assertEqual(got["state"], "ok")
         self.assertEqual([(p, a) for p, a, _ in Fake.seen], [
             ("/api/v3/user/refresh", "Bearer r1"),  # 先换
-            ("/api/v1/usage/quota-summary", f"Bearer {Fake.valid[0]}")])  # 再拿新的去查
+            ("/api/v1/usage/quota-summary", f"Bearer {Fake.valid[0]}"),  # 再拿新的去查
+            ("/api/v1/usage/timeseries", f"Bearer {Fake.valid[0]}")])
         self.assertEqual(gateway.read_session(),  # 新的一对存回文件
                          {"accessToken": Fake.valid[0], "refreshToken": "r11"})
 
@@ -716,7 +783,7 @@ class GatewayTests(unittest.TestCase):
         got = gateway.current()
         self.assertEqual(got["state"], "ok")
         self.assertEqual(self.paths(), ["/api/v1/usage/quota-summary", "/api/v3/user/refresh",
-                                        "/api/v1/usage/quota-summary"])
+                                        "/api/v1/usage/quota-summary", "/api/v1/usage/timeseries"])
 
     def test_still_401_after_refresh_is_expired(self):
         self.sign_in()
@@ -745,7 +812,8 @@ class GatewayTests(unittest.TestCase):
         Fake.valid = (jwt(now + 30), refresh)
         self.sign_in(access=Fake.valid[0], refresh=refresh)
         self.assertEqual(gateway.current()["state"], "ok")
-        self.assertEqual(self.paths(), ["/api/v3/user/refresh", "/api/v1/usage/quota-summary"])
+        self.assertEqual(self.paths(), ["/api/v3/user/refresh", "/api/v1/usage/quota-summary",
+                                        "/api/v1/usage/timeseries"])
 
     def test_login_past_30_days_is_expired_without_asking(self):
         self.sign_in(access=jwt(time.time() - 10), refresh=jwt(time.time() - 86400, nbf=1))
@@ -903,7 +971,12 @@ class GatewayTests(unittest.TestCase):
         self.sign_in()
         code, text = run()
         self.assertEqual(code, 0)
-        self.assertRegex(text, r"账面余额  \$239\.25\n已用额度  \$209\.58\n更新于    \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\n$")
+        self.assertRegex(text, r"账面余额  \$239\.25\n已用额度  \$209\.58\n今日已用  \$12\.34\n"
+                              r"更新于    \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\n$")
+        Fake.today_fail = 503  # 今天这个数拿不到：余额照常打印，今天那行写明拿不到
+        code, text = run()
+        self.assertEqual(code, 0)
+        self.assertIn("今日已用  拿不到\n", text)
         gateway.SESSION.unlink()
         self.assertEqual(run(), (1, "还没有登录态\n"))
 
@@ -948,6 +1021,7 @@ class HttpTests(FakeDataMixin, unittest.TestCase):
         self.assertEqual((status, "html" in ctype), (200, True))
         self.assertIn(b"/static/echarts.min.js", body)
         self.assertIn(b"function quotaSpan", body)  # 合计行右端的控制台额度
+        self.assertIn(b"function todayQuota", body)  # 今日卡片里的今日已用
         status, ctype, body = self.get("/static/echarts.min.js")
         self.assertEqual((status, "javascript" in ctype, len(body) > 900_000), (200, True, True))
 
@@ -956,14 +1030,23 @@ class HttpTests(FakeDataMixin, unittest.TestCase):
 
     def test_data_json_has_quota_from_the_gateway_cache(self):
         # 图表页的额度读的是 gateway 的缓存文件，图标脚本每 5 分钟查一次写的也是它，两边不用各查各的
-        write(gateway.CACHE, json.dumps({"remain": 230.58, "used": 218.98,
+        write(gateway.CACHE, json.dumps({"remain": 230.58, "used": 218.98, "today_used": 12.34,
                                          "updated": "2026-11-29 22:50:50"}).encode())
         with mock.patch.object(server, "_refresh_quota") as refresh:
             data = json.loads(self.get("/data.json")[2])
-        self.assertEqual(data["quota"], {"remain": 230.58, "used": 218.98,
+        self.assertEqual(data["quota"], {"remain": 230.58, "used": 218.98, "today_used": 12.34,
                                          "updated": "2026-11-29 22:50:50", "state": "ok"})
         self.assertFalse(data["stale"])
         refresh.assert_not_called()  # 缓存是刚写的，不用再查
+
+    def test_data_json_tolerates_a_cache_from_before_todays_spend(self):
+        # 加「今日已用」之前写的缓存没有这一项：余额和已用额度照常给，今天这个数是 null，页面那一行不显示
+        write(gateway.CACHE, json.dumps({"remain": 230.58, "used": 218.98,
+                                         "updated": "2026-11-29 22:50:50"}).encode())
+        with mock.patch.object(server, "_refresh_quota"):
+            quota = json.loads(self.get("/data.json")[2])["quota"]
+        self.assertEqual(quota, {"remain": 230.58, "used": 218.98, "today_used": None,
+                                 "updated": "2026-11-29 22:50:50", "state": "ok"})
 
     def test_data_json_refreshes_stale_quota_in_background(self):
         write(gateway.CACHE, json.dumps({"remain": 239.25, "used": 209.58,

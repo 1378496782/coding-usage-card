@@ -7,7 +7,7 @@
   - ~/.claude/projects 下的 Claude Code 命令行会话记录，和 Claude 桌面版的
     用量清单（近 7 天合计里的 Claude Code 用量）
   - 本机 git 仓库的提交统计（代码增删行数），找哪些仓库见 find_repos()
-  - GLM 网关控制台的额度（账面余额、已用额度）：由 gateway.py 去查，这里不自己发请求，
+  - GLM 网关控制台的额度（账面余额、已用额度、今日已用）：由 gateway.py 去查，这里不自己发请求，
     只把它的缓存给图表页，见 quota_now()
 
 两个进程共用这一个文件：
@@ -544,7 +544,8 @@ def _refresh_quota():
 def quota_now():
     """控制台的额度，给图表页用：(额度或 None, 是不是正在后台查)
 
-    额度是 {"remain", "used", "updated", "state"}，没配置时是 None。读的是 gateway 的缓存文件
+    额度是 {"remain", "used", "today_used", "updated", "state"}，没配置时是 None（today_used 是今天
+    用掉的，这次没拿到时是 None，页面那一行就不显示）。读的是 gateway 的缓存文件
     （gateway.CACHE）。菜单栏图标每 5 分钟查一次额度也会写它，所以这里拿到的通常就是图标上
     那个数，两边不用各查各的。缓存过了 QUOTA_TTL 秒就像用量一样不等人：先把旧的给出去，
     同时在后台再查一次，页面过一会儿再来要就是新的。没配过（.env 里没地址，或者没有登录态）

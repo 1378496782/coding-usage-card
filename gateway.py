@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
-"""GLM 网关控制台上的额度：账面余额和已用额度
+"""GLM 网关控制台上的额度：账面余额、已用额度，以及今天用掉了多少
 
-菜单栏图标用。数和控制台首页（地址栏是 <控制台>/<组名>/dashboard）是同一个接口出来的：
+菜单栏图标和图表页的「今日」用。数和控制台首页（地址栏是 <控制台>/<组名>/dashboard）是
+同一个接口出来的：
   POST <控制台>/api/v1/usage/quota-summary
                                 summary.remain 是账面余额，summary.totalUsed 是已用额度
+  POST <控制台>/api/v1/usage/timeseries
+                                按北京时间的自然日分桶，今天这一桶的 usedQuota 就是今日已用，
+                                和控制台「用量」页是同一个数
 
 管理接口只认控制台登录后签发的登录态（飞书登录），推理用的 sk- 密钥不行。登录态是两个令牌，
 2026-11-29 实测的时间如下：
@@ -30,6 +34,7 @@ GATEWAY_MANAGEMENT_URL，样例见 .env.example）。
 直接运行本脚本 = 查一次并打印。
 """
 import base64
+import datetime
 import errno
 import fcntl
 import json
@@ -53,6 +58,7 @@ TIMEOUT = 3  # 秒，一次请求最多等这么久
 UNIT = 1e9  # 接口里的金额以十亿分之一美元计数
 LOW_BALANCE = 50  # 账面余额（美元）低于它，菜单栏图标标红
 EXPIRING = 60  # accessToken 离过期不到这么多秒，就先换了再用
+BEIJING = datetime.timezone(datetime.timedelta(hours=8))  # 控制台按北京时间归天，和 server.py 的 TZ 一致
 
 
 def load_env(path=ENV):
@@ -140,15 +146,21 @@ def expires_at(token):
     return float(exp) if isinstance(exp, (int, float)) else None
 
 
-def dollars(value):
-    """接口里的金额 -> 美元，保留两位小数
+def units(value):
+    """接口里的金额 -> 十亿分之一美元的整数
 
-    接口给的是十亿分之一美元的整数（字符串）。别的写法一律抛 ValueError，由调用方当成
-    没拿到：认不出来的数宁可不出，也不能当成 0 美元显示出去。
+    接口给的是整数（字符串）。别的写法（小数、浮点数）一律抛 ValueError，由调用方当成
+    没拿到：认不出来的数宁可不出，也不能当成 0 美元显示出去。int() 对浮点数是直接截断的，
+    所以要在转之前就拒掉。
     """
     if isinstance(value, float):
         raise ValueError("金额不是整数")
-    return round(int(value) / UNIT, 2)
+    return int(value)
+
+
+def dollars(value):
+    """接口里的金额 -> 美元，保留两位小数"""
+    return round(units(value) / UNIT, 2)
 
 
 def money(amount):
@@ -188,12 +200,27 @@ def write_session(session):
 
 
 def read_cache():
-    """上一次拿到的 {"remain", "used", "updated"}，没有或坏了返回 {}"""
+    """上一次拿到的 {"remain", "used", "today_used", "updated"}，没有或坏了返回 {}
+
+    today_used 是后来加的，旧缓存里没有，缺了就是 None（今天这次没拿到）。
+    """
     try:
         data = json.loads(CACHE.read_text(encoding="utf-8"))
-        return {key: data[key] for key in ("remain", "used", "updated")}
+        return {"remain": data["remain"], "used": data["used"], "updated": data["updated"],
+                "today_used": data.get("today_used")}
     except (OSError, ValueError, KeyError, TypeError):
         return {}
+
+
+def today_range(now=None):
+    """今天这个自然日的 [起, 止)，按北京时间，写成接口要的 ISO 时间。止是明天 0 点，不含在内
+
+    控制台前端也是这么算的：start 是今天 0 点，end 是明天 0 点（2026-12-01 读它的
+    utils 包）。给了 now（Unix 时间戳）就是那一刻所在的这一天，测试用。
+    """
+    now = datetime.datetime.fromtimestamp(time.time() if now is None else now, BEIJING)
+    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
+    return start.isoformat(), (start + datetime.timedelta(days=1)).isoformat()
 
 
 @contextmanager
@@ -264,8 +291,30 @@ def refresh(session, timeout=TIMEOUT):
         return fresh
 
 
+def today_used(token, timeout=TIMEOUT):
+    """今天（北京时间的自然日）用掉的额度（美元），拿不到返回 None，账面余额照常给
+
+    和控制台「用量」页是同一个接口（见文件开头），按天分桶，今天这一桶的 usedQuota 加起来
+    就是它。控制台是分批汇总的：2026-12-01 实测每 10 分钟一批，16 点那一小时的数和「已用额度」
+    同一次跳变一模一样，比余额实际扣款的时刻最多晚十来分钟。它按请求发生的时间归天，
+    昨天深夜的用量不会算到今天。
+
+    余额已经拿到了才来问它，所以令牌肯定是对的，这里不管 401：接口变了、超时、内容认不出来，
+    都只是今天这个数不显示，不让余额和已用额度跟着变灰。
+    """
+    start, end = today_range()
+    try:
+        points = post("/api/v1/usage/timeseries", token,
+                      {"filter": {"groups": [GROUP], "start": start, "end": end},
+                       "bucket": "UsageBucketDay", "groupBy": "UsageDimensionUnset"}, timeout)["points"]
+        # 每一桶先过检再加：int() 对浮点数是截断的，先加后检的话 1.5 会被当成 1，显示成 $0.00
+        return round(sum(units(point["usedQuota"]) for point in points) / UNIT, 2)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+
+
 def ask(token, timeout=TIMEOUT):
-    """查一次额度，返回 {"remain", "used", "updated"}（金额是美元），并记进 CACHE
+    """查一次额度，返回 {"remain", "used", "today_used", "updated"}（金额是美元），并记进 CACHE
 
     401 等于服务端不认这个 accessToken，原样抛出 HTTPError，由 quota() 去换新的再试。
     """
@@ -280,6 +329,7 @@ def ask(token, timeout=TIMEOUT):
         raise unreachable(e, "控制台") from None
     except (ValueError, KeyError, TypeError) as e:
         raise GatewayError(f"额度接口返回的内容认不出来（{type(e).__name__}）") from None
+    result["today_used"] = today_used(token, timeout)
     try:
         _save(CACHE, result, 0o644)
     except OSError:
@@ -313,10 +363,11 @@ def quota(timeout=TIMEOUT):
 
 
 def current():
-    """菜单栏每次刷新调这个，不抛异常：{"state", "remain", "used", "updated", "reason"}
+    """菜单栏每次刷新调这个，不抛异常：{"state", "remain", "used", "today_used", "updated", "reason"}
 
-    state 是 ok 时后三项是刚拿到的数；stale 时是上一次的数（从没拿到过就没有这三项），
+    state 是 ok 时中间几项是刚拿到的数；stale 时是上一次的数（从没拿到过就没有这几项），
     reason 说明这次为什么没拿到；expired 和 unconfigured 只有 state 和 reason。
+    today_used 是今天用掉的额度，这次没拿到时是 None（见 today_used()）。
     """
     cached = read_cache()
     try:
@@ -351,12 +402,13 @@ def main():
         login()
         return
     result = current()
-    if result["state"] == "ok":
-        print(f"账面余额  {money(result['remain'])}\n已用额度  {money(result['used'])}\n更新于    {result['updated']}")
-        return
-    if result["state"] == "stale" and "remain" in result:
-        print(f"{result['reason']}，下面是 {result['updated']} 拿到的数\n"
-              f"账面余额  {money(result['remain'])}\n已用额度  {money(result['used'])}")
+    if "remain" in result:
+        lines = [f"账面余额  {money(result['remain'])}", f"已用额度  {money(result['used'])}",
+                 f"今日已用  {money(result['today_used']) if result.get('today_used') is not None else '拿不到'}"]
+        if result["state"] == "ok":
+            print("\n".join(lines + [f"更新于    {result['updated']}"]))
+            return
+        print(f"{result['reason']}，下面是 {result['updated']} 拿到的数\n" + "\n".join(lines))
     else:
         print(result["reason"])
     sys.exit(1)
