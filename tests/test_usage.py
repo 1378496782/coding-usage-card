@@ -1360,7 +1360,7 @@ class HttpTests(FakeDataMixin, unittest.TestCase):
         self.assertIn(b"/static/echarts.min.js", body)
         self.assertIn(b"function quotaSpan", body)  # 合计行右端的控制台额度
         self.assertIn(b"function todayQuota", body)  # 今日卡片里的今日已用
-        self.assertIn(b"function liveStrip", body)  # 模型可用性那一条
+        self.assertIn(b"function liveTable", body)  # 「今日」里的模型可用性那张表
         self.assertIn(b"function costOf", body)  # 排行和明细里按模型的金额
         status, ctype, body = self.get("/static/echarts.min.js")
         self.assertEqual((status, "javascript" in ctype, len(body) > 900_000), (200, True, True))

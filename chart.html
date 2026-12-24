@@ -39,19 +39,6 @@ h2.gap { margin-top: 10px; }
 .quota { display: flex; gap: 14px; align-items: baseline; }
 @media (max-width: 840px) { .quota { display: none; } }
 .quota.warn { color: var(--warn); }
-/* 合计行下面那一条：盯着的几个模型近 5 分钟、近 60 分钟的可用性（GLM 网关的实时指标）。没配网关时整条不出现。
-   默认盯的五个模型，两边的数都取到最宽（100.0%）时宽约 1200，1280 宽的浮层里放得下一行（2026-12-24 无头 Chrome 量的），
-   下面的卡片不会因为它折行而跳；WATCH_MODELS 填多了才会折行 */
-.live { flex: none; display: flex; flex-wrap: wrap; gap: 5px; align-items: center; margin-bottom: 10px; padding: 5px 12px; }
-.live[hidden] { display: none; }
-.live .lw { margin-right: 3px; font-size: 12px; }
-.pill { display: inline-flex; align-items: baseline; gap: 4px; padding: 2px 6px; border-radius: 999px; background: var(--hover);
-        font-size: 12px; font-variant-numeric: tabular-nums; }
-.pill .pn, .pill .ps { color: var(--muted); }
-.pill b { font-weight: 600; }
-.pill b.bad { color: var(--warn); }
-.pill b.na { color: var(--muted); font-weight: 400; }
-.live.stale .pill b { color: var(--muted); font-weight: 400; }  /* 这次没拿到新的：数还是上一次的，不变红 */
 /* 三张卡片平分剩下的高度：今日、每天的图、模型排行 */
 .row { flex: 1; min-height: 0; display: grid; grid-template-columns: 300px minmax(0, 1fr) 340px;
        gap: 10px; align-items: stretch; margin-bottom: 10px; }
@@ -68,12 +55,12 @@ h2.gap { margin-top: 10px; }
 .nm i { flex: none; width: 9px; height: 9px; border-radius: 3px; }
 .nm span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .vl { white-space: nowrap; font-variant-numeric: tabular-nums; }
-.l2 { display: flex; align-items: center; gap: 10px; margin-top: 4px; }
+.l2 { display: flex; align-items: center; gap: 10px; margin-top: 4px; min-height: 16px; }  /* 高度按小字算：没有小字的行，条也不往上贴，行距才齐 */
 .tr { flex: 1; height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
 .tr b { display: block; height: 100%; border-radius: 4px; }
 .sub { color: var(--muted); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .usd { color: var(--text); font-weight: 600; }  /* 每行的金额：GLM 网关记的美元数，比旁边的小字重一点 */
-/* 几个工具都用过的模型：次数后面每个工具一个色点，颜色和工具图例一致，各占多少写在行的悬停提示里 */
+/* 几个工具都用过的模型：小字后面每个工具一个色点，颜色和工具图例一致，各占多少写在行的悬停提示里 */
 .sub i { display: inline-block; width: 7px; height: 7px; border-radius: 2px; margin-left: 4px; vertical-align: middle; }
 /* 页面自己画的悬停提示（脚本末尾）：SwiftBar 浮层里的网页不弹系统自带的 title 提示 */
 .tip { position: fixed; left: 0; top: 0; z-index: 10; max-width: 440px; padding: 5px 9px; border-radius: 7px;
@@ -83,18 +70,24 @@ h2.gap { margin-top: 10px; }
 .tip.on { opacity: 1; }
 /* 今日那一栏 */
 .today > * { flex: none; }
-.big { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
-.big b { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.big { font-size: 22px; font-weight: 700; font-variant-numeric: tabular-nums; line-height: 1.3; }
 .context { font-size: 11px; color: var(--muted); margin-top: 2px; }
 .context:empty { display: none; }
 .context b { color: var(--text); font-weight: 600; font-variant-numeric: tabular-nums; }
-.bar { display: flex; height: 8px; border-radius: 4px; overflow: hidden; background: var(--line); margin-top: 9px; }
-.bar i { display: block; height: 100%; }
-.legend { margin-top: 4px; font-size: 11px; line-height: 1.5; color: var(--muted); }
-.legend i { display: inline-block; width: 8px; height: 8px; border-radius: 2px; margin: 0 4px 0 7px; }
-.legend i:first-child { margin-left: 0; }
-.legend span { white-space: nowrap; }  // 折行只在项与项之间，名字和它的百分比不被拆开
-.legend b { color: var(--text); font-weight: 600; }
+/* 今日栏里的「模型可用性」：盯着的几个模型近 5 分钟、近 60 分钟的可用性（GLM 网关的实时指标），一行一个模型。
+   没配网关时整张不出现。低于 75% 标红，和控制台「模型实时指标」页是同一条线 */
+.avail { width: 100%; margin-top: 10px; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.avail[hidden] { display: none; }
+.avail th { padding: 0 0 1px; color: var(--muted); font-weight: 400; text-align: right; white-space: nowrap; }
+.avail th:first-child { text-align: left; font-weight: 600; letter-spacing: .02em; }  /* 抬头和「今日」「今天的模型」一个样 */
+.avail td { padding: 1px 0; white-space: nowrap; }
+.avail td:first-child { width: 100%; max-width: 0; overflow: hidden; text-overflow: ellipsis; }  /* 名字太长就省略，不挤那两列数 */
+.avail th:not(:first-child), .avail td:not(:first-child) { padding-left: 14px; text-align: right; }  /* 表头也留，两列才挨不到一起 */
+.avail b { font-weight: 600; }
+.avail b.bad { color: var(--warn); }
+.avail b.na { color: var(--muted); font-weight: 400; }
+.avail.stale b { color: var(--muted); font-weight: 400; }  /* 这次没拿到新的：数还是上一次的，不变红 */
+.avail .when { margin-left: 5px; font-weight: 400; letter-spacing: 0; }  /* 抬头后面写明是几点的数 */
 .foot { flex: none; display: flex; gap: 14px; flex-wrap: wrap; color: var(--muted); font-size: 11px; margin-top: 8px; }
 </style>
 </head>
@@ -115,18 +108,13 @@ h2.gap { margin-top: 10px; }
 
   <div class="card summary" id="summary"></div>
 
-  <div class="card live" id="live" hidden></div>
-
   <div class="row">
     <div class="card today">
       <h2>今日</h2>
-      <div class="big"><b id="today-total"></b><span class="muted" id="today-calls"></span></div>
+      <b class="big" id="today-total"></b>
       <div class="context" id="today-context"></div>
       <div class="context" id="today-quota"></div>
-      <div class="bar" id="tools-bar"></div>
-      <div class="legend" id="tools-legend"></div>
-      <div class="bar" id="mix-bar"></div>
-      <div class="legend" id="mix-legend"></div>
+      <table class="avail" id="live" hidden></table>
       <h2 class="gap">今天的模型</h2>
       <div id="today-models"></div>
     </div>
@@ -167,8 +155,6 @@ const TOOL_SHADES = {
   "Codex":       ["#a78bfa", "#7c3aed", "#c4b5fd", "#5b21b6", "#8b5cf6", "#ddd6fe"],
   "Claude Code": ["#f59e0b", "#b45309", "#fcd34d", "#92400e", "#d97706", "#fde68a"],
 };
-const CAT_COLOR = ["#34d399", "#3b82f6", "#facc15", "#f472b6"];  // 非缓存输入、缓存读、缓存写、输出
-const CAT_NAME = ["非缓存输入", "缓存读", "缓存写", "输出"];
 const OTHER_COLOR = "#94a3b8";
 const OTHER = "其他";
 const MAX_SERIES = 8;   // 主图最多画几个，其余并进「其他」
@@ -192,6 +178,9 @@ function fmtAxis(n) {  // 纵轴刻度不带小数
   return String(n || 0);
 }
 function int(n) { return (n || 0).toLocaleString("en-US"); }
+function weekday(date) {  // "2026-12-18" → "周五"。按 UTC 的同一天算，不受这台机器时区的影响
+  return "周" + "日一二三四五六"[new Date(date + "T00:00:00Z").getUTCDay()];
+}
 function pct(part, whole) { return whole ? (100 * part / whole).toFixed(1) + "%" : "0%"; }
 function total(r) { return r[1] + r[2] + r[3] + r[4]; }
 function add(a, b) { return a.map((v, i) => v + b[i]); }
@@ -208,8 +197,6 @@ function costSum(names, days) {
   return rows.length ? rows.reduce((s, r) => ({ usd: s.usd + r.usd, requests: s.requests + r.requests, failed: s.failed + r.failed }))
                      : null;
 }
-// 金额写在用量行的第二行、调用次数后面。几行写的是同一天数的，和上面的用量对得上
-function costText(cost) { return cost ? ` · <span class="usd">${money(cost.usd)}</span>` : ""; }
 // 悬停提示里多的一句：结算请求数、失败数；金额和控制台的汇总一样 10 分钟一批，久了没更新就把时刻写出来
 function costTip(cost) {
   return cost ? ` · GLM 网关金额 ${money(cost.usd)}（结算 ${int(cost.requests)} 次，失败 ${int(cost.failed)} 次）${statsOld(state.data.stats.cost, 10)}`
@@ -315,7 +302,9 @@ function mainOption(dates, keys) {
   const last = today();
   const shown = keys.slice(0, MAX_SERIES);
   const rest = keys.slice(MAX_SERIES);
-  const labels = dates.map(d => d === last ? "今天" : d.slice(5));
+  // 天数少的时候柱子底下写两行：月-日，下面是周几；近 30 天柱子密，只写月-日。今天还是写「今天」
+  const roomy = dates.length <= 14;
+  const labels = dates.map(d => d === last ? "今天" : roomy ? `${d.slice(5)}\n${weekday(d)}` : d.slice(5));
   const colors = colorMap(dates);
   const series = shown.map(k => ({
     name: k.name, type: "bar", stack: "total", barMaxWidth: 56,
@@ -347,13 +336,13 @@ function mainOption(dates, keys) {
         const d = dates[params[0].dataIndex];
         const lines = params.filter(p => p.value > 0)
           .map(p => `${p.marker} ${p.seriesName}  <b>${fmt(p.value)}</b>  <span style="color:${css("--muted")}">${pct(p.value, totals[params[0].dataIndex])}</span>`);
-        return `<div style="font-weight:650;margin-bottom:4px">${d === last ? "今天 " : ""}${d} · 合计 <b>${fmt(totals[params[0].dataIndex])}</b></div>`
+        return `<div style="font-weight:650;margin-bottom:4px">${d === last ? "今天 · " : ""}${d} ${weekday(d)} · 合计 <b>${fmt(totals[params[0].dataIndex])}</b></div>`
              + lines.join("<br>");
       },
     }),
     xAxis: { type: "category", data: labels, axisTick: { show: false },
              axisLine: { lineStyle: { color: css("--line") } },
-             axisLabel: { color: css("--muted"), fontSize: 12 } },
+             axisLabel: { color: css("--muted"), fontSize: 12, lineHeight: 16 } },
     yAxis: { type: "value", axisLabel: { color: css("--muted"), fontSize: 11, formatter: fmtAxis },
              splitLine: { lineStyle: { color: css("--line"), type: [3, 4] } } },
     series,
@@ -361,18 +350,20 @@ function mainOption(dates, keys) {
 }
 
 // 排行里的一行：上面是名字和数，下面是条和小字。width 是条的长短（百分比）。
-// split 是这个模型分别被哪些工具用了、各占多少（toolSplit 的结果）：几个工具都用过的，次数后面
+// note 是并成「其他」的那行开头的一句（其余几个模型）。
+// split 是这个模型分别被哪些工具用了、各占多少（toolSplit 的结果）：几个工具都用过的，小字后面
 // 每个工具一个色点，各占多少写进悬停提示（data-tip，页面自己画的那种）。占比写在条旁边的话，条会被挤得只剩一小截
 // cost 是这个模型在这段天数里 GLM 网关记的金额（costOf 的结果，「其他」那行是 costSum 加出来的），
-// 有就写在调用次数后面，悬停提示里带上结算请求数和失败数
-function rankRow(name, color, width, r, share, sub, split, cost) {
+// 有就写在小字里，悬停提示里带上结算请求数和失败数
+function rankRow(name, color, width, r, share, note, split, cost) {
   const tip = (split || []).map(x => `${x.tool} ${x.share}`).join(" + ");
   const dots = (split || []).map(x => `<i style="background:${TOOL_COLOR[x.tool] || OTHER_COLOR}"></i>`).join("");
+  // 条右边的小字：那一句、金额，最后是色点。一样都没有就不留这个位置，条占满一行
+  const sub = [note, cost ? `<span class="usd">${money(cost.usd)}</span>` : ""].filter(Boolean).join(" · ") + dots;
   return `<div class="rk" data-tip="${name} · ${fmt(total(r))} tokens${tip ? " · " + tip : ""}${costTip(cost)}">
     <div class="l1"><span class="nm"><i style="background:${color}"></i><span>${name}</span></span>
     <span class="vl"><b>${fmt(total(r))}</b> <span class="muted">${share}</span></span></div>
-    <div class="l2"><span class="tr"><b style="width:${width}%;background:${color}"></b></span>
-    <span class="sub">${sub}${costText(cost)}${dots}</span></div>
+    <div class="l2"><span class="tr"><b style="width:${width}%;background:${color}"></b></span>${sub ? `<span class="sub">${sub}</span>` : ""}</div>
   </div>`;
 }
 
@@ -396,44 +387,28 @@ function rankList(dates, keys) {
     return `<div class="rk nested"><span class="nm"><i style="background:${colors.get(x.name)}"></i><span>${x.name}</span></span>
      <span class="vl"><b>${fmt(x.v)}</b> <span class="muted">${pct(x.v, total(rows.find(k => k.name === tool).r))}</span>${cost ? ` <span class="usd">${money(cost.usd)}</span>` : ""}</span></div>`;
   }).join("");
-  document.getElementById("rank").innerHTML = rows.map((k, i) => {
+  document.getElementById("rank").innerHTML = rows.map(k => {
     const v = total(k.r);
-    const sub = k.other ? `其余 ${k.count} 个${word} · ${int(k.r[0])} 次` : `${int(k.r[0])} 次`;
-    // 只有一个工具用时只写次数；几个工具都用了，次数后面加色点，各占多少在悬停提示里
+    // 几个工具都用过的模型，小字后面加色点，各占多少在悬停提示里
     const split = !k.other && k.mode === "model" ? toolSplit(k.name, dates) : null;
     // 金额只有模型那一行有。工具行的用量里混着没走网关的模型（GLM 系列），把它下面几个模型的金额加起来不是它完整的金额
     const cost = k.mode !== "model" ? null
                : k.other ? costSum(rest.map(x => x.name), state.days) : costOf(k.name, state.days);
-    return rankRow(k.name, colorOf(k, colors), (100 * v / top).toFixed(1), k.r, pct(v, grand), sub, split, cost)
+    return rankRow(k.name, colorOf(k, colors), (100 * v / top).toFixed(1), k.r, pct(v, grand),
+                   k.other ? `其余 ${k.count} 个${word}` : "", split, cost)
          + (k.mode === "tool" ? nested(k.name) : "");
   }).join("");
 }
 
-// 一条按比例分段的细条（barId），和它下面的一行图例（legendId）
-function splitBar(barId, legendId, values, colors, texts) {
-  const sum = values.reduce((s, v) => s + v, 0) || 1;
-  document.getElementById(barId).innerHTML = values.map((v, i) => v > 0
-    ? `<i style="width:${(100 * v / sum).toFixed(2)}%;background:${colors[i]}"></i>` : "").join("");
-  document.getElementById(legendId).innerHTML = values.map((v, i) =>
-    ` <span><i style="background:${colors[i]}"></i>${texts[i]} <b>${pct(v, sum)}</b></span>`).join("");
-}
-
 function todayCard(dates) {
   const t = today();
-  const g = grandOn([t]);
-  const sum = total(g);
+  const sum = total(grandOn([t]));
   document.getElementById("today-total").textContent = fmt(sum);
-  document.getElementById("today-calls").textContent = `${int(g[0])} 次调用`;
   // 拿前几天（不含今天）的日均做个参照
   const before = dates.filter(d => d !== t);
   const avg = before.length ? total(grandOn(before)) / before.length : 0;
   document.getElementById("today-context").textContent = avg
     ? `前 ${before.length} 天日均 ${fmt(avg)}，今天是它的 ${pct(sum, avg)}` : "";
-  const tools = state.data.tools;
-  splitBar("tools-bar", "tools-legend",
-           tools.map(name => total(sumOver([t], { mode: "tool", name }))),
-           tools.map(name => TOOL_COLOR[name] || OTHER_COLOR), tools);
-  splitBar("mix-bar", "mix-legend", g.slice(1), CAT_COLOR, CAT_NAME);
   // 今天的模型，能放几行列几行
   const models = keysIn("model", [t]);
   const box = document.getElementById("today-models");
@@ -446,11 +421,10 @@ function todayCard(dates) {
   // 金额是今天的（天数 1），和这一栏的用量是同一天
   const rows = shown.map(k =>
     rankRow(k.name, colors.get(k.name) || OTHER_COLOR, (100 * total(k.r) / top).toFixed(1),
-            k.r, pct(total(k.r), sum), `${int(k.r[0])} 次`, toolSplit(k.name, [t]), costOf(k.name, 1)));
+            k.r, pct(total(k.r), sum), "", toolSplit(k.name, [t]), costOf(k.name, 1)));
   if (rest.length) {
     rows.push(rankRow(OTHER, OTHER_COLOR, (100 * total(other) / top).toFixed(1), other,
-                      pct(total(other), sum), `其余 ${rest.length} 个模型 · ${int(other[0])} 次`,
-                      null, costSum(rest.map(k => k.name), 1)));
+                      pct(total(other), sum), `其余 ${rest.length} 个模型`, null, costSum(rest.map(k => k.name), 1)));
   }
   box.innerHTML = rows.join("");
 }
@@ -467,19 +441,20 @@ function todayQuota() {
                  + `更新于 ${q.updated}`;
 }
 
-// 合计行下面那一条：盯着的几个模型近 5 分钟、近 60 分钟的可用性。没配、登录态失效、还没拿到过时整条不出现。
+// 今日栏里的「模型可用性」：盯着的几个模型近 5 分钟、近 60 分钟的可用性，一行一个模型。没配、登录态失效、还没拿到过时整张不出现。
 // 低于 75% 标红，和控制台「模型实时指标」页是同一条线；那个窗口里没有请求的写 —
-function liveStrip() {
+function liveTable() {
   const el = document.getElementById("live");
   const s = state.data.stats, live = s?.live, models = live?.models;
   if (!models) { el.hidden = true; el.innerHTML = ""; return; }
-  const stale = live.state === "stale";  // 这次没拿到新的：数还是上一次的，抬头里换成是几点的（写长了这一条会折行）
+  const stale = live.state === "stale";  // 这次没拿到新的：数还是上一次的，抬头里写明是几点的
   const cell = x => x == null ? `<b class="na">—</b>` : `<b class="${x < 0.75 ? "bad" : ""}">${(x * 100).toFixed(1)}%</b>`;
   el.hidden = false;
   el.classList.toggle("stale", stale);
-  el.innerHTML = `<span>模型可用性</span><span class="muted lw">${stale ? `${live.updated.slice(11, 16)} 的数` : "5 分钟 / 60 分钟"}</span>`
-    + Object.entries(models).map(([name, v]) =>
-      `<span class="pill"><span class="pn">${name.replace(/^claude-/, "")}</span>${cell(v.m5)}<span class="ps">/</span>${cell(v.m60)}</span>`).join("");
+  el.innerHTML = `<thead><tr><th>模型可用性${stale ? `<span class="when">${live.updated.slice(11, 16)} 的数</span>` : ""}</th>`
+    + "<th>5 分钟</th><th>60 分钟</th></tr></thead>"
+    + `<tbody>${Object.entries(models).map(([name, v]) =>
+      `<tr><td>${name}</td><td>${cell(v.m5)}</td><td>${cell(v.m60)}</td></tr>`).join("")}</tbody>`;
   el.dataset.tip = "GLM 网关控制台的实时指标：整个用户组近 5 分钟、近 60 分钟的请求里没失败的占多少，低于 75% 标红，"
                  + "那个窗口里没有请求的写 —。盯哪几个模型在 .env 的 WATCH_MODELS 里改。"
                  + (stale && s.reason ? `这次没拿到新的（${s.reason}），` : "")
@@ -492,12 +467,8 @@ function costNote() {
 }
 
 function summary() {
-  const dates = windowDates();
-  const g = grandOn(dates);
   document.getElementById("summary").innerHTML =
-    `<span>近 ${state.days} 天<b>${fmt(total(g))}</b></span>` +
-    `<span class="muted">其中缓存读 ${pct(g[2], total(g))} · 共 ${int(g[0])} 次调用</span>` +
-    quotaSpan();
+    `<span>近 ${state.days} 天<b>${fmt(total(grandOn(windowDates())))}</b></span>` + quotaSpan();
 }
 
 function money(n) { return (n < 0 ? "-$" : "$") + Math.abs(n).toLocaleString("en-US",
@@ -526,7 +497,7 @@ function render() {
   const dates = windowDates();
   const keys = keysIn(state.mode, dates);
   summary();
-  liveStrip();
+  liveTable();
   todayCard(dates);
   todayQuota();
   chart.setOption(mainOption(dates, keys), true);
