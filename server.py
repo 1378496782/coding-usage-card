@@ -14,8 +14,8 @@
   - feishu_link_preview.py 是飞书签名卡的回调，直接 import 这里的 get_data()，
     数字不经过网页
   - 本文件作为服务运行时，只给菜单栏图标点开的图表页提供东西：/chart 是页面，
-    /data.json 是它的数据，/static/ 是画图用的脚本，/skins 是皮肤（有哪些、选了哪套、背景图），
-    页面用 POST /skin 改选了哪套。只监听 127.0.0.1。
+    /data.json 是它的数据，/static/ 是画图用的脚本，/skins 是皮肤（有哪些、选了哪套、背景多浓、背景图），
+    页面用 POST /skin 改后两样。只监听 127.0.0.1。
   以前这里还有一个对局域网开放的网页面板（/），2026-11-28 去掉了，/ 现在转到图表页。
 """
 import calendar
@@ -30,7 +30,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import gateway  # 控制台的额度，图表页合计行的右端要显示；它只读同目录的 .env，不依赖这里的任何东西
-import skins  # 皮肤有哪些、选了哪套，记在 skins/ 目录和 .cache/skin.json 里，见 skins.py
+import skins  # 皮肤有哪些、选了哪套、背景多浓，记在 skins/ 目录和 .cache/skin.json 里，见 skins.py
 
 HERE = Path(__file__).resolve().parent
 DB = Path.home() / ".zcode/cli/db/db.sqlite"
@@ -652,7 +652,7 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(404, "not found")
 
     def choose_skin(self):
-        """记住页面选了哪套皮肤（右上角的按钮）。别的网站也能往 127.0.0.1 发 POST，
+        """页面在下拉里选了哪套皮肤、背景拖到多浓（右上角那个下拉）。别的网站也能往 127.0.0.1 发 POST，
         所以除了看来源地址，还看 Origin 是不是这个服务自己"""
         origin = f"http://127.0.0.1:{self.server.server_address[1]}"
         if self.client_address[0] != "127.0.0.1" or self.headers.get("Origin") != origin:
@@ -662,15 +662,20 @@ class Handler(BaseHTTPRequestHandler):
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
             length = -1
-        if not 0 < length <= 256:  # 就是 {"id": "…"} 这么短
+        if not 0 < length <= 256:  # 就是 {"id": "…", "density": 43} 这么短
             self.send_error(400, "bad request")
             return
         try:
-            skin = skins.choose(json.loads(self.rfile.read(length))["id"])
-        except (ValueError, KeyError, TypeError, UnicodeDecodeError):  # 不是 json、没有 id、没有这套皮肤
+            # 两样可以只给一样：只拖了滑杆就只有 density。带了别的键就整个不收：字段名写错了要能发现，
+            # 不然收下一半，页面换了、服务端没记全
+            ask = json.loads(self.rfile.read(length))
+            if not isinstance(ask, dict) or set(ask) - {"id", "density"}:
+                raise ValueError("不是对象，或者带了不认识的项")
+            record = skins.choose(skin_id=ask.get("id"), density=ask.get("density"))
+        except (ValueError, KeyError, TypeError, UnicodeDecodeError):  # 不是 json、什么都没给、没有这套皮肤、浓淡不对
             self.send_error(400, "unknown skin")
             return
-        self.send_bytes(json.dumps({"current": skin["id"]}).encode("utf-8"),
+        self.send_bytes(json.dumps({"current": record["id"], "density": record["density"]}).encode("utf-8"),
                         "application/json; charset=utf-8")
 
     def send_bytes(self, body: bytes, content_type: str):
@@ -740,12 +745,13 @@ class Handler(BaseHTTPRequestHandler):
             self.send_bytes(json.dumps(payload).encode("utf-8"),
                             "application/json; charset=utf-8")
         elif path == "/skins":
-            # 有哪些皮肤、现在选的是哪套。每次都现读：加一个目录、换一张背景图，页面下一次取数就能看到
+            # 有哪些皮肤、现在选的是哪套、背景多浓。每次都现读：加一个目录、换一张背景图，页面下一次取数就能看到
             listing = skins.load()
             for skin in listing:
                 skin["bg"] = {tone: f"/skins/{skin['id']}/{name}" for tone, name in skin["bg"].items()}
-            self.send_bytes(json.dumps({"current": skins.current(listing)["id"], "skins": listing},
-                                       ensure_ascii=False).encode("utf-8"),
+            record = skins.saved()
+            self.send_bytes(json.dumps({"current": skins.current(listing)["id"], "density": record["density"],
+                                        "skins": listing}, ensure_ascii=False).encode("utf-8"),
                             "application/json; charset=utf-8")
         elif path.startswith("/skins/"):
             # 背景图：/skins/<id>/<文件名>。只发那套皮肤的 skin.json 里点了名的图，目录里别的东西不给

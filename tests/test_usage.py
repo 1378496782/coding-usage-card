@@ -1430,13 +1430,26 @@ class SkinTests(unittest.TestCase):
         make_skin("one", order=10)
         make_skin("two", order=20)
         self.assertEqual(skins.choose("two")["id"], "two")
-        self.assertEqual(json.loads(skins.CHOICE.read_text(encoding="utf-8")), {"id": "two"})
+        self.assertEqual(json.loads(skins.CHOICE.read_text(encoding="utf-8")), {"id": "two", "density": 43})  # 浓淡还是默认的
         self.assertEqual(skins.current()["id"], "two")
         for bad in ("three", ["two"]):  # 没有这套；id 不是字符串
             with self.assertRaises(ValueError):
                 skins.choose(bad)
         self.assertEqual(skins.current()["id"], "two")  # 被拒的没动记录
         self.assertEqual([p.name for p in skins.CHOICE.parent.iterdir()], ["skin.json"])  # 没留下写一半的临时文件
+
+    def test_density_is_saved_next_to_the_skin(self):
+        make_skin("one")
+        self.assertEqual(skins.saved(), {"id": "default", "density": 43})  # 没选过：浓淡是默认的
+        self.assertEqual(skins.choose(density=80), {"id": "default", "density": 80})  # 只拖了滑杆，皮肤不变
+        self.assertEqual(skins.choose("one", density=20), {"id": "one", "density": 20})  # 两样一起
+        self.assertEqual(skins.saved(), {"id": "one", "density": 20})
+        with self.assertRaises(ValueError):
+            skins.choose()  # 什么都没改
+        for bad in (-1, 101, "50", 1.5, True):  # 不是 0 到 100 的整数
+            with self.subTest(density=bad), self.assertRaises(ValueError):
+                skins.choose(density=bad)
+        self.assertEqual(skins.saved(), {"id": "one", "density": 20})  # 被拒的没动记录
 
     def test_forgotten_or_broken_choice_falls_back_to_default(self):
         make_skin("one")
@@ -1446,6 +1459,11 @@ class SkinTests(unittest.TestCase):
         for saved in ("{坏的", json.dumps({"id": 42}), json.dumps(["one"])):  # 记录坏了
             skins.CHOICE.write_text(saved, encoding="utf-8")
             self.assertEqual(skins.current()["id"], "default")
+            self.assertEqual(skins.saved()["density"], 43)
+        # 加浓淡之前记的只有 id；浓淡那一项写得不对
+        for saved, want in (({"id": "one"}, 43), ({"id": "one", "density": "很浓"}, 43), ({"id": "one", "density": 5}, 5)):
+            skins.CHOICE.write_text(json.dumps(saved, ensure_ascii=False), encoding="utf-8")
+            self.assertEqual(skins.saved()["density"], want)
 
 
 class HttpTests(FakeDataMixin, unittest.TestCase):
@@ -1511,7 +1529,7 @@ class HttpTests(FakeDataMixin, unittest.TestCase):
     def test_skins_lists_folders_and_serves_their_pictures(self):
         make_skin("test-ball", bg={"light": "bg-light.jpg"})
         listing = json.loads(self.get("/skins")[2])
-        self.assertEqual(listing["current"], "default")
+        self.assertEqual((listing["current"], listing["density"]), ("default", 43))
         self.assertEqual([(s["id"], s["name"], s["bg"]) for s in listing["skins"]],
                          [("default", "跟随系统", {}),
                           ("test-ball", "测试 · 篮球", {"light": "/skins/test-ball/bg-light.jpg"})])
@@ -1537,14 +1555,20 @@ class HttpTests(FakeDataMixin, unittest.TestCase):
         for headers in ({}, {"Origin": other_host}, {"Origin": "https://evil.example"}):
             with self.subTest(headers=headers):
                 self.assertEqual(self.post("/skin", body, **headers)[0], 403)
-        self.assertEqual(skins.current()["id"], "default")  # 被拒的没动记录
-        status, body = self.post("/skin", body, Origin=origin)
-        self.assertEqual((status, json.loads(body)), (200, {"current": "test-ball"}))
-        self.assertEqual(json.loads(self.get("/skins")[2])["current"], "test-ball")  # 记住了
-        for bad in (b"nope", b'{"id": "three"}', b"{}", b"[1]", b'{"id": ["test-ball"]}', b"", b"x" * 300):
-            with self.subTest(body=bad[:30]):
-                self.assertEqual(self.post("/skin", bad, Origin=origin)[0], 400)  # 不是 json、没有这套、太长
-        self.assertEqual(skins.current()["id"], "test-ball")  # 被拒的没动记录
+        self.assertEqual(skins.saved(), {"id": "default", "density": 43})  # 被拒的没动记录
+        # 选一套、只拖滑杆、两样一起改
+        for sent, want in (({"id": "test-ball"}, ("test-ball", 43)), ({"density": 80}, ("test-ball", 80)),
+                           ({"id": "default", "density": 0}, ("default", 0))):
+            with self.subTest(sent=sent):
+                status, reply = self.post("/skin", json.dumps(sent).encode(), Origin=origin)
+                self.assertEqual((status, json.loads(reply)), (200, {"current": want[0], "density": want[1]}))
+        listing = json.loads(self.get("/skins")[2])
+        self.assertEqual((listing["current"], listing["density"]), ("default", 0))  # 记住了
+        for bad in (b"nope", b'{"id": "three"}', b"{}", b"[1]", b'{"id": ["test-ball"]}', b'{"id": "default", "bg": 5}',
+                    b'{"density": 101}', b'{"density": "50"}', b"", b"x" * 300):
+            with self.subTest(body=bad[:40]):
+                self.assertEqual(self.post("/skin", bad, Origin=origin)[0], 400)  # 不是 json、没有这套、浓淡不对、太长
+        self.assertEqual(skins.saved(), {"id": "default", "density": 0})  # 被拒的没动记录
         self.assertEqual(self.post("/data.json", body, Origin=origin)[0], 404)  # 收 POST 的只有 /skin
 
     def quota_payload(self, used, updated="2026-11-29 22:50:50"):

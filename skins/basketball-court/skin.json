@@ -6,7 +6,7 @@
   "palette": {
     "light": {
       "--bg": "#f1e2c6",
-      "--card": "rgba(255, 247, 234, .72)",
+      "--card": "#fff7ea",
       "--text": "#2a1c0f",
       "--muted": "#7b6750",
       "--line": "#e3cfab",
@@ -20,7 +20,7 @@
     },
     "dark": {
       "--bg": "#1a110a",
-      "--card": "rgba(38, 27, 18, .72)",
+      "--card": "#261b12",
       "--text": "#f6ead7",
       "--muted": "#b59d80",
       "--line": "#4b3926",

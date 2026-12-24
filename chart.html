@@ -95,28 +95,63 @@ h2.gap { margin-top: 10px; }
    图铺满整页，卡片改成半透明的毛玻璃，图隔着卡片若隐若现；图上再压一层往这套皮肤底色靠的遮罩
    （body::before）。遮罩画在卡片下面：.wrap 是定位元素，排在它后面画 */
 .wrap { position: relative; }
-body.skinned { background: var(--bg) var(--skin-bg, none) center / cover no-repeat; }
-/* 遮罩整页是往这套皮肤底色靠的一层；最上面一行（页签、「更新于」、换皮肤的按钮）渐变回不透明的底色，
+body.skinned { --pane: color-mix(in srgb, var(--card) var(--card-alpha, 72%), transparent);
+               background: var(--bg) var(--skin-bg, none) center / cover no-repeat; }
+/* 遮罩整页是往这套皮肤底色靠的一层；最上面一行（页签、「更新于」、换皮肤的下拉）渐变回不透明的底色，
    那里的字是直接压在背景上的 */
 body.skinned::before { content: ""; position: fixed; inset: 0; pointer-events: none;
                        background: linear-gradient(var(--bg) 0, var(--veil, transparent) 9%, var(--veil, transparent) 100%); }
-body.skinned .card, body.skinned .tabs { -webkit-backdrop-filter: blur(24px); backdrop-filter: blur(24px); }
-/* 今日那一栏：背景图里的主体（人、球、房子）就放在它下半截的后面。上半截照常是卡片，今日的数和
-   可用性表都在那里；四成以下渐透明，主体从那里露出来。「今天的模型」那几行自己垫一块玻璃（.glass），
-   字压在图上也看得清；列表没占满时，下面空出来的就是主体 */
-body.skinned .today { background: linear-gradient(var(--card) 0 42%, transparent 62%); }
+/* 卡片多透、多模糊都跟着右上角下拉里的滑杆走（脚本按浓淡写 --card-alpha 和 --blur）：淡那头是不透明的
+   卡片、24 像素的毛玻璃，图隔着卡片只是一层色；浓那头卡片只剩一成五不透明、不模糊，背景图整幅看得清 */
+body.skinned .card, body.skinned .tabs { background: var(--pane);
+                                         -webkit-backdrop-filter: blur(var(--blur, 24px)); backdrop-filter: blur(var(--blur, 24px)); }
+/* 今日那一栏：毛玻璃只铺上半截（::before），到四成以下渐透明，连它身后的模糊也一起淡掉，背景图从那里
+   清楚地露出来。今日的数和可用性表都在上半截的卡片上。「今天的模型」那几行自己垫一块玻璃（.glass），
+   字压在图上也看得清；列表没占满时，下面空出来的就是图。
+   这张卡片自己不糊（不然下半截的图也是糊的），.today 立成一层，::before 的 -1 才留在这张卡片里 */
+body.skinned .today { position: relative; isolation: isolate; background: none;
+                      -webkit-backdrop-filter: none; backdrop-filter: none; }
+body.skinned .today::before { content: ""; position: absolute; inset: 0; z-index: -1; border-radius: inherit;
+                              background: var(--pane);
+                              -webkit-backdrop-filter: blur(var(--blur, 24px)); backdrop-filter: blur(var(--blur, 24px));
+                              -webkit-mask-image: linear-gradient(#000 0 42%, transparent 62%);
+                              mask-image: linear-gradient(#000 0 42%, transparent 62%); }
 body.skinned .today h2 { text-shadow: 0 0 3px var(--tip, var(--card)), 0 0 1px var(--tip, var(--card)); }
 .glass { border-radius: 8px; }
-body.skinned .glass { background: color-mix(in srgb, var(--card) 82%, transparent);
-                       -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); }
+body.skinned .glass { background: color-mix(in srgb, var(--card) var(--glass-alpha, 59%), transparent);
+                       -webkit-backdrop-filter: blur(calc(var(--blur, 24px) * .4));
+                       backdrop-filter: blur(calc(var(--blur, 24px) * .4)); }
 /* 页脚的字直接压在背景图上，给它也垫一条玻璃 */
-body.skinned .foot { background: var(--card); border-radius: 8px; padding: 4px 10px; margin: 0 -10px;
-                      -webkit-backdrop-filter: blur(24px); backdrop-filter: blur(24px); }
-/* 右上角换皮肤的按钮：写着现在是哪套，点一下换下一套 */
+body.skinned .foot { background: var(--pane); border-radius: 8px; padding: 4px 10px; margin: 0 -10px;
+                      -webkit-backdrop-filter: blur(var(--blur, 24px)); backdrop-filter: blur(var(--blur, 24px)); }
+/* 浓那头卡片快没了，字是直接压在背景图上的：给字垫一圈卡片色的光晕（--halo，脚本按浓淡写，淡的那头是 0），
+   字才和底下的图分得开。图里的字（图例、坐标轴）由脚本给 ECharts 画同样的光晕 */
+body.skinned .card, body.skinned .tabs, body.skinned .foot {
+  text-shadow: 0 0 var(--halo, 0px) var(--card), 0 0 var(--halo, 0px) var(--card), 0 0 var(--halo, 0px) var(--card); }
+/* 右上角换皮肤：按钮写着现在是哪套，点一下在它下面展开一个下拉，里面一套皮肤一行，
+   最底下一根调背景浓淡的滑杆。下拉是自己画的，不用原生的 select：原生的弹层在浮层里弹不弹得出来没把握，
+   自己画的在哪儿都一样，也放得下滑杆 */
+.skin { position: relative; }
+.skin[hidden] { display: none; }
 .skin-btn { border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 12px;
             padding: 3px 10px; border-radius: 6px; cursor: pointer; white-space: nowrap; }
-.skin-btn:hover { background: var(--hover); color: var(--text); }
-.skin-btn[hidden] { display: none; }
+.skin-btn::after { content: " ▾"; }
+.skin-btn:hover, .skin-btn[aria-expanded="true"] { background: var(--hover); color: var(--text); }
+.skin-menu { position: absolute; top: calc(100% + 6px); right: 0; z-index: 5; min-width: 212px; padding: 5px;
+             border-radius: 10px; background: var(--tip, var(--card)); color: var(--text);
+             box-shadow: 0 0 0 1px var(--card-line, var(--line)), 0 10px 28px rgba(0, 0, 0, .22); }
+.skin-menu[hidden] { display: none; }
+.skin-opt { display: flex; align-items: center; gap: 8px; width: 100%; padding: 6px 10px; border: 0; border-radius: 6px;
+            background: transparent; color: inherit; font: inherit; font-size: 13px; text-align: left; cursor: pointer; }
+.skin-opt:hover { background: var(--hover); }
+.skin-opt.on { font-weight: 600; }
+.skin-opt .tick { margin-left: auto; visibility: hidden; color: var(--muted); font-weight: 400; }
+.skin-opt.on .tick { visibility: visible; }
+/* 背景浓淡：往右拖卡片更透、图更明显。没有背景图的皮肤（跟随系统）没有可调的，这一行不出现 */
+.skin-density { display: flex; align-items: center; gap: 8px; margin-top: 5px; padding: 8px 10px 5px;
+                border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); white-space: nowrap; cursor: default; }
+.skin-density[hidden] { display: none; }
+.skin-density input { flex: 1; min-width: 96px; margin: 0; accent-color: var(--accent, #0284c7); cursor: pointer; }
 </style>
 </head>
 <body>
@@ -131,7 +166,15 @@ body.skinned .foot { background: var(--card); border-radius: 8px; padding: 4px 1
       <button data-days="30">近 30 天</button>
     </div>
     <span class="spacer"></span>
-    <button class="skin-btn" id="skin" hidden></button>
+    <div class="skin" id="skin" hidden>
+      <button class="skin-btn" id="skin-btn" aria-haspopup="menu" aria-expanded="false"></button>
+      <div class="skin-menu" id="skin-menu" role="menu" hidden>
+        <div id="skin-list"></div>
+        <label class="skin-density" id="skin-density" data-tip="背景图露出来多少：往右卡片更透，图更明显。拖着先看效果，松手记下来">
+          <b>背景</b> 淡 <input type="range" id="skin-range" min="0" max="100" step="1"> 浓
+        </label>
+      </div>
+    </div>
     <span class="muted" id="updated"></span>
   </header>
 
@@ -176,12 +219,13 @@ body.skinned .foot { background: var(--card); border-radius: 8px; padding: 4px 1
 //    stats: {cost: {days: {天数: {模型: {usd, requests, failed}}}, updated, state},
 //            live: {models: {模型: {m5, m60}}, updated, state}, reason} | 未配置时没有
 // 皮肤来自 /skins（服务还是旧版本时没有这个接口，那就只有「跟随系统」一套，按钮也不出现）：
-//    {current: 选中的 id, skins: [{id, name, emoji, mode: "auto" | "dark",
+//    {current: 选中的 id, density: 背景浓淡 0~100, skins: [{id, name, emoji, mode: "auto" | "dark",
 //                                  palette: {light: {CSS 变量: 值}, dark: {…}},
 //                                  bg: {light: 网址, dark: 网址},
 //                                  chart: {工具: [色阶…], other: 灰}}]}
 // 「跟随系统」排在第一个，没有 palette、bg、chart：颜色就是下面写死的这组。选了别的皮肤，
-// applySkin() 把它的 palette 写进 CSS 变量，把它的 chart 换进 TOOL_SHADES 这几个变量里
+// applySkin() 把它的 palette 写进 CSS 变量，把它的 chart 换进 TOOL_SHADES 这几个变量里，
+// 再按 density 写卡片的透明度。右上角的下拉里一套皮肤一行，底下一根调 density 的滑杆
 const EMPTY = [0, 0, 0, 0, 0];
 // 模型的颜色跟着用它最多的那个工具走。同一个工具下的几个模型用这个色的深浅分开，按用量从多到少往下取，
 // 第一个就是工具自己的颜色（TOOL_COLOR）；OTHER_COLOR 是并成「其他」时用的灰。跟随系统这套是蓝、紫、黄
@@ -197,7 +241,9 @@ let OTHER_COLOR = "#94a3b8";
 const OTHER = "其他";
 const MAX_SERIES = 8;   // 主图最多画几个，其余并进「其他」
 const MAX_ROWS = 12;    // 排行最多列 11 个，其余并成「其他」一行；再多一屏放不下
-const state = { data: null, days: 7, mode: "model", skins: null, skin: null };
+// 背景浓淡的默认值，和 skins.py 里的 DEFAULT_DENSITY 是一个数，两处要一起改
+const DENSITY = 43;
+const state = { data: null, days: 7, mode: "model", skins: null, skin: null, density: DENSITY, revision: 0 };
 const chart = echarts.init(document.getElementById("chart"));
 
 function css(name) {
@@ -336,6 +382,9 @@ function legendRows(names) {
   return rows;
 }
 
+// 图里字的底色光晕：卡片快没了的时候字直接压在背景图上，和页面上别的字一样垫一圈卡片色（样式里的 --halo）。
+// ECharts 的模糊半径同样的数看着更淡，给两倍
+function halo() { return { textShadowColor: css("--card"), textShadowBlur: parseFloat(css("--halo")) * 2 }; }
 function mainOption(dates, keys) {
   const last = today();
   const shown = keys.slice(0, MAX_SERIES);
@@ -358,7 +407,7 @@ function mainOption(dates, keys) {
   if (dates.length <= 14) {  // 天数少的时候，在柱子顶上标出每天的合计
     series.push({ name: "合计", type: "bar", stack: "total", data: totals.map(() => 0),
                   itemStyle: { color: "transparent" }, tooltip: { show: false },
-                  label: { show: true, position: "top", color: css("--muted"), fontSize: 11,
+                  label: { show: true, position: "top", color: css("--muted"), fontSize: 11, ...halo(),
                            formatter: p => fmt(totals[p.dataIndex]) } });
   }
   const names = series.map(s => s.name).filter(n => n !== "合计");  // 「合计」只用来在柱顶标数，不进图例
@@ -368,7 +417,7 @@ function mainOption(dates, keys) {
     grid: { left: 8, right: 12, top: legendTop, bottom: 4, containLabel: true },
     legend: { data: names, top: 0, left: 0, right: 0, icon: "roundRect", itemWidth: 10,
               itemHeight: 10, itemGap: LEGEND_GAP,
-              textStyle: { color: css("--muted"), fontSize: 12 } },
+              textStyle: { color: css("--muted"), fontSize: 12, ...halo() } },
     tooltip: Object.assign(tooltip(), {
       formatter: params => {
         const d = dates[params[0].dataIndex];
@@ -380,8 +429,8 @@ function mainOption(dates, keys) {
     }),
     xAxis: { type: "category", data: labels, axisTick: { show: false },
              axisLine: { lineStyle: { color: css("--line") } },
-             axisLabel: { color: css("--muted"), fontSize: 12, lineHeight: 16 } },
-    yAxis: { type: "value", axisLabel: { color: css("--muted"), fontSize: 11, formatter: fmtAxis },
+             axisLabel: { color: css("--muted"), fontSize: 12, lineHeight: 16, ...halo() } },
+    yAxis: { type: "value", axisLabel: { color: css("--muted"), fontSize: 11, formatter: fmtAxis, ...halo() },
              splitLine: { lineStyle: { color: css("--line"), type: [3, 4] } } },
     series,
   };
@@ -537,7 +586,8 @@ function quotaSpan() {
 const BASE_VARS = ["--bg", "--card", "--text", "--muted", "--line", "--hover", "--warn", "--skin-bg"];
 let written = [];  // 上一套皮肤往行内样式里写过的变量
 
-// 换皮肤：把这套皮肤的颜色写进 CSS 变量，图表用的三个工具的色阶换成它的，右上角的按钮写上它的名字。
+// 换皮肤：把这套皮肤的颜色写进 CSS 变量，图表用的三个工具的色阶换成它的，按背景浓淡写卡片的透明度，
+// 右上角的按钮写上它的名字、下拉里照着重画一遍。
 // 先清掉上一套写过的，再写这套的：这套没写的变量就用样式表里「跟随系统」的值。
 // 这套皮肤写死了固定深色的就用它 dark 那套颜色，不然跟着系统的深浅。调用之后要 render() 才重画
 function applySkin() {
@@ -552,43 +602,115 @@ function applySkin() {
   const picture = skin?.bg?.[tone];
   document.body.classList.toggle("skinned", !!picture);
   if (picture) root.style.setProperty("--skin-bg", `url("${picture}")`);
+  // 卡片多透、多模糊都跟着浓淡走（t 是 0 到 1）：淡那头卡片不透明、毛玻璃 24 像素；浓那头只剩一成五、
+  // 不模糊，背景图整幅看得清。「今天的模型」底下那块玻璃直接压在图上，跟着卡片走，再淡两成
+  const t = state.density / 100, alpha = 100 - 49 * t - 36 * t * t;
+  root.style.setProperty("--card-alpha", alpha.toFixed(0) + "%");
+  root.style.setProperty("--glass-alpha", (alpha * 0.82).toFixed(0) + "%");
+  root.style.setProperty("--blur", (24 * (1 - t) * (1 - t)).toFixed(1) + "px");
+  // 浓过一半以后卡片快没了，字直接压在图上：给字垫一圈卡片色的光晕，越浓越厚
+  root.style.setProperty("--halo", (Math.max(0, t - 0.5) * 12).toFixed(1) + "px");
   const shades = skin?.chart || {};
   TOOL_SHADES = Object.keys(shades).length ? shades : DEFAULT_SHADES;
   TOOL_COLOR = Object.fromEntries(Object.entries(TOOL_SHADES).map(([tool, s]) => [tool, s[0]]));
   OTHER_COLOR = shades.other || "#94a3b8";
-  const btn = document.getElementById("skin");
-  btn.hidden = !state.skins;
-  btn.textContent = skin ? `${skin.emoji} ${skin.name}` : "";
-  btn.dataset.tip = "皮肤，点一下换下一套。盯着的模型、金额这些不受影响";
+  skinBtn.textContent = skin ? `${skin.emoji} ${skin.name}` : "";
+  drawSkinMenu(tone);
 }
 
-// 服务端给的皮肤列表（/skins 的内容）。皮肤以服务端记的为准：选中的那套和现在不一样才换
-function useSkins(listing) {
-  if (state.saving) return;  // 按钮刚点过、还没记上：这次先不动，记上了下一次取数就是新的
+// 右上角的下拉里有什么：所有的皮肤一套一行，选中的那行打勾；下面是背景浓淡的滑杆，
+// 当前这套没有背景图（跟随系统）时就没有可调的，这一行不出现
+function drawSkinMenu(tone) {
+  skinList.replaceChildren(...(state.skins || []).map(s => {
+    const on = s.id === state.skin?.id;
+    const row = document.createElement("button");
+    row.type = "button";
+    row.className = on ? "skin-opt on" : "skin-opt";
+    row.dataset.skin = s.id;
+    row.setAttribute("role", "menuitemradio");
+    row.setAttribute("aria-checked", String(on));
+    for (const text of [s.emoji, s.name]) {
+      const part = document.createElement("span");
+      part.textContent = text;
+      row.append(part);
+    }
+    const tick = document.createElement("span");
+    tick.className = "tick";
+    tick.textContent = "✓";
+    row.append(tick);
+    return row;
+  }));
+  skinDensity.hidden = !state.skin?.bg?.[tone];
+  skinRange.value = state.density;
+}
+
+// 服务端给的（/skins 的内容）。以服务端记的为准：选中的那套、浓淡和现在不一样才换。
+// seen 是这次取数发出去时页面的 revision（见 saveSkin）：那是本地改动之前发出去的，拿回来的再旧也不算
+function useSkins(listing, seen) {
+  if (state.saving || seen !== state.revision) return;  // 刚改过还没记上，或者这是改动之前发出去的请求
   const skins = Array.isArray(listing?.skins) ? listing.skins : [];
   const skin = skins.find(s => s.id === listing?.current) || skins[0] || null;
   // 只有一套（服务还是旧版本、或者谁都没加）就没有什么可换的
   state.skins = skins.length > 1 ? skins : null;
-  if (skin?.id === state.skin?.id) return;
+  skinBox.hidden = !state.skins;
+  const given = listing?.density;
+  const density = Number.isInteger(given) && 0 <= given && given <= 100 ? given : DENSITY;
+  if (skin?.id === state.skin?.id && density === state.density) return;
   state.skin = skin;
+  state.density = density;
   applySkin();
 }
 
-// 点一下换下一套（最后一套后面是第一套）。页面先换，再告诉服务端记下来；没记上的话下一次取数会换回去。
-// 菜单栏图标的图标是它自己读同一个记录，下次刷新时跟着换
-document.getElementById("skin").addEventListener("click", () => {
-  const skins = state.skins;
-  if (!skins) return;
-  const next = skins[(skins.findIndex(s => s.id === state.skin?.id) + 1) % skins.length];
+// 把改动告诉服务端记下来。页面是先换的；没记上的话下一次取数会回到服务端记的那套。
+// 菜单栏图标的图标是它自己读同一个记录，下次刷新时跟着换。revision 记的是本地改过几回
+function saveSkin(change) {
+  state.saving = true;
+  state.revision += 1;
+  fetch("/skin", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(change) })
+    .catch(() => {})  // 没记上不影响看
+    .finally(() => { state.saving = false; });
+}
+function closeSkinMenu() { skinMenu.hidden = true; skinBtn.setAttribute("aria-expanded", "false"); }
+
+const skinBox = document.getElementById("skin"), skinBtn = document.getElementById("skin-btn");
+const skinMenu = document.getElementById("skin-menu"), skinList = document.getElementById("skin-list");
+const skinDensity = document.getElementById("skin-density"), skinRange = document.getElementById("skin-range");
+skinBtn.addEventListener("click", () => {
+  if (!state.skins) return;
+  skinMenu.hidden = !skinMenu.hidden;
+  skinBtn.setAttribute("aria-expanded", String(!skinMenu.hidden));
+});
+skinMenu.addEventListener("click", e => {
+  const next = state.skins?.find(s => s.id === e.target.closest("[data-skin]")?.dataset.skin);
+  if (!next) return;
+  closeSkinMenu();
+  if (next.id === state.skin?.id) return;
   state.skin = next;
   applySkin();
   render();
-  state.saving = true;
-  fetch("/skin", { method: "POST", headers: { "Content-Type": "application/json" },
-                   body: JSON.stringify({ id: next.id }) })
-    .catch(() => {})  // 没记上不影响看，下一次取数会回到服务端记的那套
-    .finally(() => { state.saving = false; });
+  saveSkin({ id: next.id });
 });
+// 点下拉外面的任何地方、按 Esc，都收起
+document.addEventListener("click", e => { if (!skinMenu.hidden && !skinBox.contains(e.target)) closeSkinMenu(); });
+document.addEventListener("keydown", e => { if (e.key === "Escape" && !skinMenu.hidden) closeSkinMenu(); });
+// 光晕变了，让图里的字（图例、坐标轴、柱顶的合计）跟着变。只改文字样式、不重画数据，拖着滑杆时柱子不会跳
+function haloChart() {
+  if (!state.data) return;
+  const series = chart.getOption().series.map(s => s.name === "合计" ? { label: halo() } : {});
+  chart.setOption({ legend: { textStyle: halo() }, xAxis: { axisLabel: halo() }, yAxis: { axisLabel: halo() }, series });
+}
+// 背景浓淡：拖着的时候只改页面看效果，松手了再记到服务端。拖的时候压住取数送来的值，免得正拖着被换回去；
+// 万一松手的事件没来（拖着一半浮层被关了），两秒后放开
+let holdTimer;
+skinRange.addEventListener("input", () => {
+  state.density = +skinRange.value;
+  applySkin();
+  haloChart();
+  state.saving = true;
+  clearTimeout(holdTimer);
+  holdTimer = setTimeout(() => { state.saving = false; }, 2000);
+});
+skinRange.addEventListener("change", () => { clearTimeout(holdTimer); saveSkin({ density: +skinRange.value }); });
 
 function render() {
   if (!state.data) return;
@@ -609,6 +731,7 @@ async function load() {
   const el = document.getElementById("updated");
   try {
     // 皮肤单独一个接口。取不到（服务还是旧版本）不算错：那就是只有「跟随系统」一套
+    const seen = state.revision;  // 发请求的这一刻页面改过几回：回来的时候对不上，这次的皮肤就不算
     const [resp, skinsResp] = await Promise.all(
       [fetch("/data.json", { cache: "no-store" }), fetch("/skins", { cache: "no-store" }).catch(() => null)]);
     if (!resp.ok) throw new Error("HTTP " + resp.status);
@@ -620,7 +743,7 @@ async function load() {
       return;
     }
     state.data = data;
-    useSkins(listing);
+    useSkins(listing, seen);
     // 服务器给的是上一次算的数时，把算的时刻写明白，过 1.2 秒再取一次（后台重算要大半秒）
     el.textContent = data.stale ? `更新中… 现在是 ${data.updated.slice(11, 16)} 算的` : "更新于 " + data.updated.slice(11, 16);
     render();

@@ -6,7 +6,7 @@
   "palette": {
     "dark": {
       "--bg": "#0b1315",
-      "--card": "rgba(15, 26, 29, .72)",
+      "--card": "#0f1a1d",
       "--text": "#ece4d2",
       "--muted": "#8fa0a2",
       "--heading": "#c9a45c",

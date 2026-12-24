@@ -7,8 +7,9 @@
 目录名就是皮肤的 id。加一套皮肤就是加一个目录，不用改代码。「跟随系统」是内置的，不在目录里，
 总是排在第一个：没有背景图，深浅跟着系统，颜色是 chart.html 里写死的那组。
 
-选了哪套记在 .cache/skin.json 里：图表页右上角的按钮改它，菜单栏图标的图标跟着它换。
-server.py 和 menubar.py 两个进程都用这一个文件，所以每次都现读磁盘，不做缓存。
+选了哪套、背景多浓记在 .cache/skin.json 里（{"id": 皮肤 id, "density": 0 到 100}）：图表页右上角的
+下拉改它，菜单栏图标的图标跟着它换。server.py 和 menubar.py 两个进程都用这一个文件，所以每次都
+现读磁盘，不做缓存。
 """
 import json
 import re
@@ -22,6 +23,9 @@ PICTURES = (".jpg", ".jpeg", ".png", ".webp")
 
 DEFAULT = {"id": "default", "name": "跟随系统", "icon": ":bolt.fill:", "emoji": "⚡",
            "mode": "auto", "order": 0, "palette": {}, "chart": {}, "bg": {}}
+# 背景浓淡的默认值（0 最淡，卡片不透明；100 最浓，卡片三成五不透明）。这个数下卡片七成多不透明，
+# 字读得清，图隔着卡片隐约透出来。chart.html 里有一份一样的，两处要一起改
+DEFAULT_DENSITY = 43
 # id 会拼进路径和网址，只能是小写字母、数字、连字符，别的一律不认
 VALID_ID = re.compile(r"[a-z0-9][a-z0-9-]*")
 VARIABLE = re.compile(r"--[a-z0-9-]+")
@@ -54,7 +58,7 @@ def _read(path: Path) -> dict:
         skin[key] = value.strip()
     if skin["mode"] not in ("auto", "dark"):
         raise ValueError("mode 只能是 auto 或 dark")
-    order = spec.get("order", 1000)  # 右上角的按钮按这个顺序轮换，小的在前；没写的排在后面
+    order = spec.get("order", 1000)  # 右上角下拉里的顺序，小的在前；没写的排在后面
     if isinstance(order, bool) or not isinstance(order, int):
         raise ValueError("order 要是整数")
     skin["order"] = order
@@ -111,31 +115,60 @@ def load() -> list:
     return found[:1] + sorted(found[1:], key=lambda skin: (skin["order"], skin["id"]))
 
 
+def _density(value) -> int:
+    """背景浓淡：0 到 100 的整数"""
+    if isinstance(value, bool) or not isinstance(value, int) or not 0 <= value <= 100:
+        raise ValueError("density 要是 0 到 100 的整数")
+    return value
+
+
+def saved() -> dict:
+    """记录文件里存的：{"id": 皮肤 id, "density": 背景浓淡}。
+    没选过、文件读不出来、哪一项不对，那一项就是默认的。id 是不是还对应着一套皮肤，这里不管，current() 管"""
+    record = {"id": DEFAULT["id"], "density": DEFAULT_DENSITY}
+    try:
+        stored = json.loads(CHOICE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return record
+    if isinstance(stored, dict):
+        if isinstance(stored.get("id"), str):
+            record["id"] = stored["id"]
+        try:
+            record["density"] = _density(stored.get("density", DEFAULT_DENSITY))
+        except ValueError:
+            pass
+    return record
+
+
 def current(skins: list = None) -> dict:
     """现在选的那套皮肤。没选过、记的皮肤已经删了、记的东西坏了，都是「跟随系统」
 
     skins 是 load() 的结果；不给就自己读一遍。
     """
-    skin_id = DEFAULT["id"]
-    try:
-        saved = json.loads(CHOICE.read_text(encoding="utf-8"))
-        if isinstance(saved, dict) and isinstance(saved.get("id"), str):
-            skin_id = saved["id"]
-    except (OSError, ValueError):
-        pass
+    skin_id = saved()["id"]
     for skin in load() if skins is None else skins:
         if skin["id"] == skin_id:
             return skin
     return dict(DEFAULT)
 
 
-def choose(skin_id: str, skins: list = None) -> dict:
-    """选一套皮肤：记进 .cache/skin.json，返回这套皮肤。没有这套就抛 ValueError，不动原来的记录"""
-    for skin in load() if skins is None else skins:
-        if skin["id"] == skin_id:
-            CHOICE.parent.mkdir(parents=True, exist_ok=True)
-            pending = CHOICE.with_name(CHOICE.name + ".tmp")
-            pending.write_text(json.dumps({"id": skin_id}), encoding="utf-8")
-            pending.replace(CHOICE)  # 换名字是原子的，另一个进程不会读到写了一半的
-            return skin
-    raise ValueError(f"没有这套皮肤：{skin_id!r}")
+def choose(skin_id: str = None, density: int = None, skins: list = None) -> dict:
+    """改选了哪套皮肤、背景多浓：记进 .cache/skin.json，返回新的记录 {"id", "density"}。
+    两样至少给一样。没有这套皮肤、浓淡不是 0 到 100 的整数，就抛 ValueError，不动原来的记录"""
+    if skin_id is None and density is None:
+        raise ValueError("什么都没改")
+    record = saved()
+    if skin_id is not None:
+        for skin in load() if skins is None else skins:
+            if skin["id"] == skin_id:
+                break
+        else:
+            raise ValueError(f"没有这套皮肤：{skin_id!r}")
+        record["id"] = skin_id
+    if density is not None:
+        record["density"] = _density(density)
+    CHOICE.parent.mkdir(parents=True, exist_ok=True)
+    pending = CHOICE.with_name(CHOICE.name + ".tmp")
+    pending.write_text(json.dumps(record), encoding="utf-8")
+    pending.replace(CHOICE)  # 换名字是原子的，另一个进程不会读到写了一半的
+    return record
