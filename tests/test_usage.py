@@ -47,6 +47,7 @@ sys.path.insert(0, str(BASE))
 import gateway  # noqa: E402
 import menubar  # noqa: E402
 import server  # noqa: E402
+import skins  # noqa: E402
 
 BJ = datetime.timezone(datetime.timedelta(hours=8))
 UTC = datetime.timezone.utc
@@ -119,6 +120,23 @@ def write(path, data, mtime=None):
     path.write_bytes(data)
     if mtime is not None:
         os.utime(path, (mtime, mtime))
+
+
+def make_skin(skin_id="test-ball", **changes):
+    """在（测试里指到临时目录的）skins/ 下造一套带背景图的皮肤，目录名就是它的 id。
+    changes 覆盖 skin.json 里的项"""
+    spec = {
+        "name": "测试 · 篮球", "icon": ":basketball:", "emoji": "🏀",
+        "palette": {"light": {"--bg": "#ffffff"}, "dark": {"--bg": "#000000"}},
+        "chart": {"ZCode": ["#aaaaaa", "#0000ff"], "Codex": ["#aa0000", "#550000"],
+                  "Claude Code": ["#00aa00", "#005500"], "other": "#808080"},
+        "bg": {"light": "bg-light.jpg"}, **changes,
+    }
+    folder = skins.SKINS / skin_id
+    write(folder / "bg-light.jpg", b"\xff\xd8 fake jpeg")
+    write(folder / "notes.txt", "目录里别的文件".encode())
+    write(folder / "skin.json", json.dumps(spec, ensure_ascii=False).encode())
+    return folder
 
 
 def build_fake_usage(root, now):
@@ -277,6 +295,11 @@ class FakeDataMixin:
             LOCK=self.root / "gateway-session.lock")
         gate.start()
         self.addCleanup(gate.stop)
+        # 皮肤也一样：皮肤目录指到临时目录里（没有，就只有「跟随系统」），选了哪套也记在临时目录。
+        # 本机真的选过篮球的话，菜单栏标题的图标就不是闪电了，测试不能跟着变
+        skin = mock.patch.multiple(skins, SKINS=self.root / "skins", CHOICE=self.root / "choice" / "skin.json")
+        skin.start()
+        self.addCleanup(skin.stop)
         # collect() 里的 SQL 用真实时钟，所以数据按真实的“今天”造；缓存每次从零开始
         for cache in (server._cache, server._usage_cache):
             cache.update({"ts": 0.0, "data": None})
@@ -511,6 +534,17 @@ class DataTests(FakeDataMixin, unittest.TestCase):
             out = menubar.build()
         self.assertTrue(out[0].startswith(":bolt.fill: 5.0M | "), out[0])
         self.assertRegex(out[2], r"左键看图表 · 更新于 \d{2}:\d{2}")
+
+    def test_menubar_icon_follows_the_skin(self):
+        # 图表页右上角选了哪套皮肤，菜单栏标题最前面的图标就换成那套的；默认那套还是闪电
+        fake = {"days": [day(0)], "usage": {"Codex": {day(0): [1, 100 * BIG, 0, 0, 0]}}}
+        make_skin(icon=":theatermasks:")
+        skins.choose("test-ball")
+        with mock.patch.object(menubar, "fetch_usage", return_value=fake):
+            self.assertTrue(menubar.build()[0].startswith(":theatermasks: 100.0M | "))  # 数字、竖线、参数都不变
+        with mock.patch.object(skins, "current", side_effect=OSError("读不到")), \
+                mock.patch.object(menubar, "fetch_usage", return_value=fake):
+            self.assertTrue(menubar.build()[0].startswith(":bolt.fill: 100.0M | "))  # 读不到就用默认的
 
     def quota_section(self, quota):
         """给了额度的状态，返回 (标题行, “GLM 网关额度”那一段的菜单行)
@@ -1324,6 +1358,96 @@ class GatewayTests(unittest.TestCase):
         self.assertIn("HTTP 500", heading)
 
 
+class SkinTests(unittest.TestCase):
+    """图表页的皮肤：skins/ 目录里每套一个文件夹，选了哪套记在 .cache/skin.json"""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="skins-test-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        patcher = mock.patch.multiple(skins, SKINS=self.root / "skins", CHOICE=self.root / "choice" / "skin.json")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def test_without_any_skins_there_is_only_the_default(self):
+        self.assertEqual([s["id"] for s in skins.load()], ["default"])
+        self.assertEqual(skins.current()["icon"], ":bolt.fill:")  # 没选过
+        skins.choose("default")
+        self.assertEqual(skins.current()["id"], "default")  # 选了默认也记得住
+
+    def test_each_folder_is_one_skin_and_order_sets_the_sequence(self):
+        make_skin("zeta", order=30)
+        make_skin("beta-ball", order=10, name="篮球", bg={"light": "bg-light.jpg", "dark": "bg-dark.png"})
+        make_skin("alpha-no-order")  # 没写 order 的排在后面
+        listing = skins.load()
+        self.assertEqual([s["id"] for s in listing], ["default", "beta-ball", "zeta", "alpha-no-order"])
+        skin = listing[1]
+        self.assertEqual((skin["name"], skin["icon"], skin["emoji"], skin["mode"]),
+                         ("篮球", ":basketball:", "🏀", "auto"))
+        self.assertEqual(skin["bg"], {"light": "bg-light.jpg"})  # 只认 skin.json 点了名、而且真在的图
+        self.assertEqual(skin["chart"]["ZCode"], ["#aaaaaa", "#0000ff"])
+        self.assertEqual(skin["chart"]["other"], "#808080")
+        self.assertEqual(skin["palette"], {"light": {"--bg": "#ffffff"}, "dark": {"--bg": "#000000"}})
+
+    def test_broken_skins_are_skipped(self):
+        make_skin("good-one")
+        base = {"name": "x", "icon": ":x:", "emoji": "❌",
+                "palette": {"light": {"--bg": "#ffffff"}, "dark": {"--bg": "#000000"}},
+                "chart": {"ZCode": ["#aaaaaa", "#0000ff"], "Codex": ["#aa0000", "#550000"],
+                          "Claude Code": ["#00aa00", "#005500"], "other": "#808080"}}
+        broken = [  # (目录名, skin.json 的内容)。哪一项不对都整套跳过，不影响别的
+            ("not-json", "{坏了"),
+            ("not-object", [1, 2]),
+            ("no-name", {k: v for k, v in base.items() if k != "name"}),
+            ("blank-name", {**base, "name": "  "}),
+            ("bad-mode", {**base, "mode": "blue"}),
+            ("bad-order", {**base, "order": "1"}),
+            ("no-light", {**base, "palette": {"dark": {"--bg": "#000000"}}}),  # 深浅跟着系统的两套都要有
+            ("bad-variable", {**base, "palette": {"light": {"bg": "#ffffff"}, "dark": {"--bg": "#000000"}}}),
+            ("short-shades", {**base, "chart": {**base["chart"], "Codex": ["#aa0000"]}}),  # 至少两个色
+            ("bad-color", {**base, "chart": {**base["chart"], "other": "gray"}}),
+            ("no-chart", {k: v for k, v in base.items() if k != "chart"}),
+            ("bad-bg", {**base, "bg": ["bg-light.jpg"]}),
+        ]
+        for name, spec in broken:
+            write(skins.SKINS / name / "skin.json", (spec if isinstance(spec, str) else json.dumps(spec)).encode())
+        make_skin("Bad_Name")  # 目录名不合规：只能是小写字母、数字、连字符
+        self.assertEqual([s["id"] for s in skins.load()], ["default", "good-one"])
+
+    def test_dark_skin_needs_only_the_dark_palette(self):
+        make_skin("night", mode="dark", palette={"dark": {"--bg": "#111111"}})
+        self.assertEqual(skins.load()[1]["palette"], {"dark": {"--bg": "#111111"}})
+        make_skin("night-without-dark", mode="dark", palette={"light": {"--bg": "#ffffff"}})
+        self.assertEqual([s["id"] for s in skins.load()], ["default", "night"])
+
+    def test_picture_that_is_not_there_means_no_background(self):
+        make_skin("gone", bg={"light": "missing.jpg"})  # 写了，图不在
+        make_skin("elsewhere", bg={"light": "sub/bg-light.jpg", "dark": "../evil.jpg"})  # 不在这个目录里
+        make_skin("not-picture", bg={"light": "notes.txt"})  # 不是图片
+        self.assertEqual([(s["id"], s["bg"]) for s in skins.load()[1:]],
+                         [("elsewhere", {}), ("gone", {}), ("not-picture", {})])  # 皮肤照样能选，只是没有背景
+
+    def test_choice_is_remembered_and_bad_ones_refused(self):
+        make_skin("one", order=10)
+        make_skin("two", order=20)
+        self.assertEqual(skins.choose("two")["id"], "two")
+        self.assertEqual(json.loads(skins.CHOICE.read_text(encoding="utf-8")), {"id": "two"})
+        self.assertEqual(skins.current()["id"], "two")
+        for bad in ("three", ["two"]):  # 没有这套；id 不是字符串
+            with self.assertRaises(ValueError):
+                skins.choose(bad)
+        self.assertEqual(skins.current()["id"], "two")  # 被拒的没动记录
+        self.assertEqual([p.name for p in skins.CHOICE.parent.iterdir()], ["skin.json"])  # 没留下写一半的临时文件
+
+    def test_forgotten_or_broken_choice_falls_back_to_default(self):
+        make_skin("one")
+        skins.choose("one")
+        shutil.rmtree(skins.SKINS / "one")  # 这套皮肤被删了
+        self.assertEqual(skins.current()["id"], "default")
+        for saved in ("{坏的", json.dumps({"id": 42}), json.dumps(["one"])):  # 记录坏了
+            skins.CHOICE.write_text(saved, encoding="utf-8")
+            self.assertEqual(skins.current()["id"], "default")
+
+
 class HttpTests(FakeDataMixin, unittest.TestCase):
     """服务跑在临时端口上，只听 127.0.0.1"""
 
@@ -1347,6 +1471,16 @@ class HttpTests(FakeDataMixin, unittest.TestCase):
         except urllib.error.HTTPError as e:
             return e.code, "", e.read()
 
+    def post(self, path, body, **headers):
+        """发一次 POST，返回 (状态码, 正文)。headers 里可以带 Origin"""
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+        try:
+            conn.request("POST", path, body=body, headers=headers)
+            resp = conn.getresponse()
+            return resp.status, resp.read()
+        finally:
+            conn.close()
+
     def test_data_json_has_models(self):
         status, ctype, body = self.get("/data.json")
         data = json.loads(body)
@@ -1369,8 +1503,49 @@ class HttpTests(FakeDataMixin, unittest.TestCase):
         self.assertIn(b"function todayQuota", body)  # 今日卡片里的今日已用
         self.assertIn(b"function liveTable", body)  # 「今日」里的模型可用性那张表
         self.assertIn(b"function costOf", body)  # 排行和明细里按模型的金额
+        self.assertIn(b"function applySkin", body)  # 皮肤：右上角的按钮轮换，颜色、背景、色阶跟着换
+        self.assertIn(b'id="skin"', body)
         status, ctype, body = self.get("/static/echarts.min.js")
         self.assertEqual((status, "javascript" in ctype, len(body) > 900_000), (200, True, True))
+
+    def test_skins_lists_folders_and_serves_their_pictures(self):
+        make_skin("test-ball", bg={"light": "bg-light.jpg"})
+        listing = json.loads(self.get("/skins")[2])
+        self.assertEqual(listing["current"], "default")
+        self.assertEqual([(s["id"], s["name"], s["bg"]) for s in listing["skins"]],
+                         [("default", "跟随系统", {}),
+                          ("test-ball", "测试 · 篮球", {"light": "/skins/test-ball/bg-light.jpg"})])
+        status, headers, body = self.request("/skins/test-ball/bg-light.jpg")
+        self.assertEqual((status, headers["Content-Type"], body), (200, "image/jpeg", b"\xff\xd8 fake jpeg"))
+        self.assertEqual(headers["Cache-Control"], "no-cache")  # 背景图可能被换掉，不让浏览器久存
+        # 没换过的话带着时间来问，回 304 不重发（和 /chart、/static/ 同一个办法）
+        status, _, body = self.request("/skins/test-ball/bg-light.jpg",
+                                       {"If-Modified-Since": headers["Last-Modified"]})
+        self.assertEqual((status, body), (304, b""))
+        # 目录里的别的东西不给：配置文件、没点名的文件、别的皮肤、借路径往外走，都不发
+        for path in ("/skins/test-ball/skin.json", "/skins/test-ball/notes.txt", "/skins/test-ball/",
+                     "/skins/", "/skins/nope/bg-light.jpg", "/skins/test-ball/a/b.jpg",
+                     "/skins/test-ball/..%2F..%2Fskin.json"):
+            with self.subTest(path=path):
+                self.assertEqual(self.request(path)[0], 404)
+
+    def test_choosing_a_skin_is_only_for_this_page(self):
+        # 别的网站也能往 127.0.0.1 发 POST，所以只认这个服务自己的页面发来的：Origin 得一字不差
+        make_skin("test-ball")
+        origin, other_host = f"http://127.0.0.1:{self.port}", f"http://localhost:{self.port}"
+        body = json.dumps({"id": "test-ball"}).encode()
+        for headers in ({}, {"Origin": other_host}, {"Origin": "https://evil.example"}):
+            with self.subTest(headers=headers):
+                self.assertEqual(self.post("/skin", body, **headers)[0], 403)
+        self.assertEqual(skins.current()["id"], "default")  # 被拒的没动记录
+        status, body = self.post("/skin", body, Origin=origin)
+        self.assertEqual((status, json.loads(body)), (200, {"current": "test-ball"}))
+        self.assertEqual(json.loads(self.get("/skins")[2])["current"], "test-ball")  # 记住了
+        for bad in (b"nope", b'{"id": "three"}', b"{}", b"[1]", b'{"id": ["test-ball"]}', b"", b"x" * 300):
+            with self.subTest(body=bad[:30]):
+                self.assertEqual(self.post("/skin", bad, Origin=origin)[0], 400)  # 不是 json、没有这套、太长
+        self.assertEqual(skins.current()["id"], "test-ball")  # 被拒的没动记录
+        self.assertEqual(self.post("/data.json", body, Origin=origin)[0], 404)  # 收 POST 的只有 /skin
 
     def quota_payload(self, used, updated="2026-11-29 22:50:50"):
         return {"state": "ok", "remain": 230.58, "used": used, "updated": updated}

@@ -1,0 +1,55 @@
+{
+  "name": "第五人格 · 角色",
+  "icon": ":theatermasks:",
+  "emoji": "🎭",
+  "order": 20,
+  "palette": {
+    "dark": {
+      "--bg": "#0b1315",
+      "--card": "rgba(15, 26, 29, .72)",
+      "--text": "#ece4d2",
+      "--muted": "#8fa0a2",
+      "--heading": "#c9a45c",
+      "--line": "#283b3e",
+      "--hover": "rgba(201, 164, 92, .1)",
+      "--warn": "#ff5a5a",
+      "--accent": "#b3894a",
+      "--on-accent": "#0b1315",
+      "--card-line": "rgba(201, 164, 92, .28)",
+      "--tip": "#122023",
+      "--veil": "rgba(6, 14, 16, .22)",
+      "--heading-font": "\"Songti SC\", \"STSong\", Georgia, serif"
+    }
+  },
+  "chart": {
+    "ZCode": [
+      "#5fb3c4",
+      "#2e8b9e",
+      "#9fd6e0",
+      "#1f6f80",
+      "#7cc6d4",
+      "#cbeaef"
+    ],
+    "Codex": [
+      "#c9a45c",
+      "#a8842f",
+      "#e0c58a",
+      "#8a6a1c",
+      "#d8b462",
+      "#efe0b8"
+    ],
+    "Claude Code": [
+      "#c0475a",
+      "#9a2c3f",
+      "#e08a98",
+      "#7c1f30",
+      "#d2606f",
+      "#f0b8c0"
+    ],
+    "other": "#7d8f92"
+  },
+  "mode": "dark",
+  "bg": {
+    "dark": "bg-dark.jpg"
+  }
+}

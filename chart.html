@@ -23,15 +23,17 @@ body { margin: 0; background: var(--bg); color: var(--text);
 .wrap { height: 100%; max-width: 1280px; margin: 0 auto; padding: 14px 18px 12px;
         display: flex; flex-direction: column; }
 header { flex: none; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-bottom: 10px; }
-h2 { flex: none; font-size: 12px; font-weight: 600; color: var(--muted); margin: 0 0 6px; letter-spacing: .02em; }
+h2 { flex: none; font-size: 12px; font-weight: 600; color: var(--heading, var(--muted)); margin: 0 0 6px;
+     letter-spacing: .02em; font-family: var(--heading-font, inherit); }
 h2.gap { margin-top: 10px; }
 .tabs { display: flex; gap: 2px; background: var(--card); border-radius: 8px; padding: 2px; }
 .tabs button { border: 0; background: transparent; color: var(--muted); font: inherit;
                padding: 3px 11px; border-radius: 6px; cursor: pointer; }
-.tabs button.on { background: var(--text); color: var(--bg); }
+.tabs button.on { background: var(--accent, var(--text)); color: var(--on-accent, var(--bg)); }
 .spacer { flex: 1; }
 .muted { color: var(--muted); }
-.card { background: var(--card); border-radius: 10px; padding: 10px 12px; }
+.card { background: var(--card); border-radius: 10px; padding: 10px 12px;
+        box-shadow: 0 0 0 1px var(--card-line, transparent); }
 .summary { flex: none; display: flex; gap: 26px; align-items: baseline; margin-bottom: 10px; padding: 7px 12px;
            white-space: nowrap; overflow: hidden; }
 .summary b { font-size: 20px; font-weight: 700; margin-left: 5px; font-variant-numeric: tabular-nums; }
@@ -64,7 +66,7 @@ h2.gap { margin-top: 10px; }
 .sub i { display: inline-block; width: 7px; height: 7px; border-radius: 2px; margin-left: 4px; vertical-align: middle; }
 /* 页面自己画的悬停提示（脚本末尾）：SwiftBar 浮层里的网页不弹系统自带的 title 提示 */
 .tip { position: fixed; left: 0; top: 0; z-index: 10; max-width: 440px; padding: 5px 9px; border-radius: 7px;
-       border: 1px solid var(--line); background: var(--card); box-shadow: 0 6px 20px rgba(0, 0, 0, .18);
+       border: 1px solid var(--line); background: var(--tip, var(--card)); box-shadow: 0 6px 20px rgba(0, 0, 0, .18);
        color: var(--text); font-size: 11px; line-height: 1.45; white-space: normal;
        pointer-events: none; opacity: 0; }
 .tip.on { opacity: 1; }
@@ -89,6 +91,32 @@ h2.gap { margin-top: 10px; }
 .avail.stale b { color: var(--muted); font-weight: 400; }  /* 这次没拿到新的：数还是上一次的，不变红 */
 .avail .when { margin-left: 5px; font-weight: 400; letter-spacing: 0; }  /* 抬头后面写明是几点的数 */
 .foot { flex: none; display: flex; gap: 14px; flex-wrap: wrap; color: var(--muted); font-size: 11px; margin-top: 8px; }
+/* 皮肤（脚本里的 applySkin）：选中的皮肤把一组颜色写进上面这些 CSS 变量。带背景图的皮肤另加两样：
+   图铺满整页，卡片改成半透明的毛玻璃，图隔着卡片若隐若现；图上再压一层往这套皮肤底色靠的遮罩
+   （body::before）。遮罩画在卡片下面：.wrap 是定位元素，排在它后面画 */
+.wrap { position: relative; }
+body.skinned { background: var(--bg) var(--skin-bg, none) center / cover no-repeat; }
+/* 遮罩整页是往这套皮肤底色靠的一层；最上面一行（页签、「更新于」、换皮肤的按钮）渐变回不透明的底色，
+   那里的字是直接压在背景上的 */
+body.skinned::before { content: ""; position: fixed; inset: 0; pointer-events: none;
+                       background: linear-gradient(var(--bg) 0, var(--veil, transparent) 9%, var(--veil, transparent) 100%); }
+body.skinned .card, body.skinned .tabs { -webkit-backdrop-filter: blur(24px); backdrop-filter: blur(24px); }
+/* 今日那一栏：背景图里的主体（人、球、房子）就放在它下半截的后面。上半截照常是卡片，今日的数和
+   可用性表都在那里；四成以下渐透明，主体从那里露出来。「今天的模型」那几行自己垫一块玻璃（.glass），
+   字压在图上也看得清；列表没占满时，下面空出来的就是主体 */
+body.skinned .today { background: linear-gradient(var(--card) 0 42%, transparent 62%); }
+body.skinned .today h2 { text-shadow: 0 0 3px var(--tip, var(--card)), 0 0 1px var(--tip, var(--card)); }
+.glass { border-radius: 8px; }
+body.skinned .glass { background: color-mix(in srgb, var(--card) 82%, transparent);
+                       -webkit-backdrop-filter: blur(10px); backdrop-filter: blur(10px); }
+/* 页脚的字直接压在背景图上，给它也垫一条玻璃 */
+body.skinned .foot { background: var(--card); border-radius: 8px; padding: 4px 10px; margin: 0 -10px;
+                      -webkit-backdrop-filter: blur(24px); backdrop-filter: blur(24px); }
+/* 右上角换皮肤的按钮：写着现在是哪套，点一下换下一套 */
+.skin-btn { border: 0; background: transparent; color: var(--muted); font: inherit; font-size: 12px;
+            padding: 3px 10px; border-radius: 6px; cursor: pointer; white-space: nowrap; }
+.skin-btn:hover { background: var(--hover); color: var(--text); }
+.skin-btn[hidden] { display: none; }
 </style>
 </head>
 <body>
@@ -103,6 +131,7 @@ h2.gap { margin-top: 10px; }
       <button data-days="30">近 30 天</button>
     </div>
     <span class="spacer"></span>
+    <button class="skin-btn" id="skin" hidden></button>
     <span class="muted" id="updated"></span>
   </header>
 
@@ -116,7 +145,7 @@ h2.gap { margin-top: 10px; }
       <div class="context" id="today-quota"></div>
       <table class="avail" id="live" hidden></table>
       <h2 class="gap">今天的模型</h2>
-      <div id="today-models"></div>
+      <div id="today-models"><div class="glass" id="today-rows"></div></div>
     </div>
     <div class="card"><h2 id="chart-title"></h2><div class="chart-box"><div id="chart"></div></div></div>
     <div class="card"><h2 id="rank-title"></h2><div id="rank"></div></div>
@@ -146,20 +175,29 @@ h2.gap { margin-top: 10px; }
 // 各自带 state，stale 是这次没拿到新的、数还是上一次的
 //    stats: {cost: {days: {天数: {模型: {usd, requests, failed}}}, updated, state},
 //            live: {models: {模型: {m5, m60}}, updated, state}, reason} | 未配置时没有
+// 皮肤来自 /skins（服务还是旧版本时没有这个接口，那就只有「跟随系统」一套，按钮也不出现）：
+//    {current: 选中的 id, skins: [{id, name, emoji, mode: "auto" | "dark",
+//                                  palette: {light: {CSS 变量: 值}, dark: {…}},
+//                                  bg: {light: 网址, dark: 网址},
+//                                  chart: {工具: [色阶…], other: 灰}}]}
+// 「跟随系统」排在第一个，没有 palette、bg、chart：颜色就是下面写死的这组。选了别的皮肤，
+// applySkin() 把它的 palette 写进 CSS 变量，把它的 chart 换进 TOOL_SHADES 这几个变量里
 const EMPTY = [0, 0, 0, 0, 0];
-const TOOL_COLOR = { "ZCode": "#38bdf8", "Codex": "#a78bfa", "Claude Code": "#f59e0b" };
-// 模型的颜色跟着用它最多的那个工具走：蓝的是 ZCode 里用的，紫的是 Codex，黄的是 Claude Code。
-// 同一个工具下的几个模型用这个色的深浅分开，按用量从多到少往下取，第一个就是工具自己的颜色
-const TOOL_SHADES = {
+// 模型的颜色跟着用它最多的那个工具走。同一个工具下的几个模型用这个色的深浅分开，按用量从多到少往下取，
+// 第一个就是工具自己的颜色（TOOL_COLOR）；OTHER_COLOR 是并成「其他」时用的灰。跟随系统这套是蓝、紫、黄
+const DEFAULT_SHADES = {
   "ZCode":       ["#38bdf8", "#0284c7", "#7dd3fc", "#075985", "#0ea5e9", "#bae6fd"],
   "Codex":       ["#a78bfa", "#7c3aed", "#c4b5fd", "#5b21b6", "#8b5cf6", "#ddd6fe"],
   "Claude Code": ["#f59e0b", "#b45309", "#fcd34d", "#92400e", "#d97706", "#fde68a"],
 };
-const OTHER_COLOR = "#94a3b8";
+// 下面这三个跟着皮肤换（applySkin），别处照常用
+let TOOL_SHADES = DEFAULT_SHADES;
+let TOOL_COLOR = Object.fromEntries(Object.entries(DEFAULT_SHADES).map(([tool, s]) => [tool, s[0]]));
+let OTHER_COLOR = "#94a3b8";
 const OTHER = "其他";
 const MAX_SERIES = 8;   // 主图最多画几个，其余并进「其他」
 const MAX_ROWS = 12;    // 排行最多列 11 个，其余并成「其他」一行；再多一屏放不下
-const state = { data: null, days: 7, mode: "model" };
+const state = { data: null, days: 7, mode: "model", skins: null, skin: null };
 const chart = echarts.init(document.getElementById("chart"));
 
 function css(name) {
@@ -273,7 +311,7 @@ function kindName() { return state.mode === "model" ? "模型" : "工具"; }
 
 function tooltip() {
   return { trigger: "axis", axisPointer: { type: "shadow" }, confine: true,
-           backgroundColor: css("--card"), borderColor: css("--line"),
+           backgroundColor: css("--tip") || css("--card"), borderColor: css("--line"),
            textStyle: { color: css("--text"), fontSize: 12 },
            extraCssText: "box-shadow:0 6px 20px rgba(0,0,0,.25);border-radius:8px;" };
 }
@@ -426,7 +464,8 @@ function todayCard(dates) {
     rows.push(rankRow(OTHER, OTHER_COLOR, (100 * total(other) / top).toFixed(1), other,
                       pct(total(other), sum), `其余 ${rest.length} 个模型`, null, costSum(rest.map(k => k.name), 1)));
   }
-  box.innerHTML = rows.join("");
+  // 行写进里面那层 .glass 里：选了带背景图的皮肤时它垫一块玻璃，字才不直接压在图上
+  document.getElementById("today-rows").innerHTML = rows.join("");
 }
 
 // 今日卡片里的「GLM 网关额度 · 今日已用」。没配、登录态失效、或者这次没拿到今天的数，这一行不出现；
@@ -492,6 +531,63 @@ function quotaSpan() {
          `<span class="muted">账面余额 ${money(q.remain)}${quotaWhen(q)}</span></span>`;
 }
 
+// 样式表里「跟随系统」用到的变量。换回它时这些都要从行内样式里清掉，样式表里的值才生效
+const BASE_VARS = ["--bg", "--card", "--text", "--muted", "--line", "--hover", "--warn", "--skin-bg"];
+let written = [];  // 上一套皮肤往行内样式里写过的变量
+
+// 换皮肤：把这套皮肤的颜色写进 CSS 变量，图表用的三个工具的色阶换成它的，右上角的按钮写上它的名字。
+// 先清掉上一套写过的，再写这套的：这套没写的变量就用样式表里「跟随系统」的值。
+// 这套皮肤写死了固定深色的就用它 dark 那套颜色，不然跟着系统的深浅。调用之后要 render() 才重画
+function applySkin() {
+  const skin = state.skin, root = document.documentElement;
+  const tone = skin?.mode === "dark" || matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  for (const name of new Set([...BASE_VARS, ...written])) root.style.removeProperty(name);
+  const colors = skin?.palette?.[tone] || {};
+  written = Object.keys(colors);
+  for (const [name, value] of Object.entries(colors)) root.style.setProperty(name, value);
+  root.style.colorScheme = skin?.mode === "dark" ? "dark" : "";
+  // 有背景图才铺图、才把卡片做成半透明的毛玻璃
+  const picture = skin?.bg?.[tone];
+  document.body.classList.toggle("skinned", !!picture);
+  if (picture) root.style.setProperty("--skin-bg", `url("${picture}")`);
+  const shades = skin?.chart || {};
+  TOOL_SHADES = Object.keys(shades).length ? shades : DEFAULT_SHADES;
+  TOOL_COLOR = Object.fromEntries(Object.entries(TOOL_SHADES).map(([tool, s]) => [tool, s[0]]));
+  OTHER_COLOR = shades.other || "#94a3b8";
+  const btn = document.getElementById("skin");
+  btn.hidden = !state.skins;
+  btn.textContent = skin ? `${skin.emoji} ${skin.name}` : "";
+  btn.dataset.tip = "皮肤，点一下换下一套。盯着的模型、金额这些不受影响";
+}
+
+// 服务端给的皮肤列表（/skins 的内容）。皮肤以服务端记的为准：选中的那套和现在不一样才换
+function useSkins(listing) {
+  if (state.saving) return;  // 按钮刚点过、还没记上：这次先不动，记上了下一次取数就是新的
+  const skins = Array.isArray(listing?.skins) ? listing.skins : [];
+  const skin = skins.find(s => s.id === listing?.current) || skins[0] || null;
+  // 只有一套（服务还是旧版本、或者谁都没加）就没有什么可换的
+  state.skins = skins.length > 1 ? skins : null;
+  if (skin?.id === state.skin?.id) return;
+  state.skin = skin;
+  applySkin();
+}
+
+// 点一下换下一套（最后一套后面是第一套）。页面先换，再告诉服务端记下来；没记上的话下一次取数会换回去。
+// 菜单栏图标的图标是它自己读同一个记录，下次刷新时跟着换
+document.getElementById("skin").addEventListener("click", () => {
+  const skins = state.skins;
+  if (!skins) return;
+  const next = skins[(skins.findIndex(s => s.id === state.skin?.id) + 1) % skins.length];
+  state.skin = next;
+  applySkin();
+  render();
+  state.saving = true;
+  fetch("/skin", { method: "POST", headers: { "Content-Type": "application/json" },
+                   body: JSON.stringify({ id: next.id }) })
+    .catch(() => {})  // 没记上不影响看，下一次取数会回到服务端记的那套
+    .finally(() => { state.saving = false; });
+});
+
 function render() {
   if (!state.data) return;
   const dates = windowDates();
@@ -510,9 +606,11 @@ function render() {
 async function load() {
   const el = document.getElementById("updated");
   try {
-    const resp = await fetch("/data.json", { cache: "no-store" });
+    // 皮肤单独一个接口。取不到（服务还是旧版本）不算错：那就是只有「跟随系统」一套
+    const [resp, skinsResp] = await Promise.all(
+      [fetch("/data.json", { cache: "no-store" }), fetch("/skins", { cache: "no-store" }).catch(() => null)]);
     if (!resp.ok) throw new Error("HTTP " + resp.status);
-    const data = await resp.json();
+    const [data, listing] = await Promise.all([resp.json(), skinsResp?.ok ? skinsResp.json() : null]);
     if (!data.models) data.models = {};
     // chart.html 改过之后版本号会变，这时重新加载自己，浮层里就换成了新页面
     if (state.data && data.chart_version !== state.data.chart_version) {
@@ -520,6 +618,7 @@ async function load() {
       return;
     }
     state.data = data;
+    useSkins(listing);
     // 服务器给的是上一次算的数时，把算的时刻写明白，过 1.2 秒再取一次（后台重算要大半秒）
     el.textContent = data.stale ? `更新中… 现在是 ${data.updated.slice(11, 16)} 算的` : "更新于 " + data.updated.slice(11, 16);
     render();
@@ -572,7 +671,8 @@ new ResizeObserver(() => {
   redrawQueued = true;
   requestAnimationFrame(() => { redrawQueued = false; chart.resize(); render(); });
 }).observe(document.querySelector(".chart-box"));
-matchMedia("(prefers-color-scheme: dark)").addEventListener("change", render);  // 外观变了颜色要重取
+// 外观变了：深浅跟着系统的皮肤要换成另一套颜色，图的文字和网格也要重取颜色重画
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { applySkin(); render(); });
 // 浮层关着的时候 SwiftBar 并不销毁这个页面，所以不看的时候不请求；
 // 一打开（页面重新可见）立刻刷新一次，开着的时候每 60 秒一次
 document.addEventListener("visibilitychange", () => { if (!document.hidden) load(); });

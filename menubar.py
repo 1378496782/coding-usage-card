@@ -9,6 +9,8 @@
 “GLM 网关额度”，账面余额和已用额度都有；再往下一段“模型可用性”，盯着的几个模型近 5 分钟、
 近 60 分钟的可用性各一行。没配就没有这两段，和以前一样。
 
+标题最前面的图标跟着图表页选的皮肤走（闪电、篮球、面具），见 skins.py。
+
 安装:
   1. brew install --cask swiftbar，打开一次，在设置里看它的插件目录
   2. 在插件目录里放一个 ai-usage.5m.sh，文件名里的 5m 是刷新间隔，内容三行:
@@ -29,6 +31,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import gateway
 import server
+import skins
 
 MONO = "font=Menlo size=13"  # 等宽字体，明细的列才对得齐
 DIM = "color=#6E6E73,#98989D"  # 浅色、深色外观各一个灰
@@ -157,7 +160,11 @@ def build():
     shown = f" · {gateway.money(balance)}" if balance is not None else ""
     # 余额不足才标红，而且数得是刚拿到的：断网时顶着的旧数不变红
     low = f" {RED}" if balance is not None and quota.get("state") == "ok" and balance < gateway.LOW_BALANCE else ""
-    lines = [f":bolt.fill: {fmt(total_m)}{shown} | {CHART}{low}", "---",
+    try:  # 标题的图标跟着图表页选的皮肤走（闪电、篮球、面具）；读不到就用默认的闪电
+        icon = skins.current()["icon"]
+    except Exception:  # noqa: BLE001
+        icon = skins.DEFAULT["icon"]
+    lines = [f"{icon} {fmt(total_m)}{shown} | {CHART}{low}", "---",
              f"左键看图表 · 更新于 {updated} | {DIM}", *quota_lines(quota), *live]
     try:  # 这一块读不到不影响下面的
         lines += ["---", "今天最费 token 的会话 · ZCode"]

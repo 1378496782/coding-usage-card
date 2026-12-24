@@ -1,0 +1,68 @@
+{
+  "name": "篮球 · 球场",
+  "icon": ":basketball:",
+  "emoji": "🏀",
+  "order": 12,
+  "palette": {
+    "light": {
+      "--bg": "#f1e2c6",
+      "--card": "rgba(255, 247, 234, .72)",
+      "--text": "#2a1c0f",
+      "--muted": "#7b6750",
+      "--line": "#e3cfab",
+      "--hover": "rgba(120, 70, 20, .08)",
+      "--warn": "#b91c1c",
+      "--accent": "#e8711c",
+      "--on-accent": "#2a1c0f",
+      "--card-line": "rgba(150, 85, 20, .22)",
+      "--tip": "#fff7ea",
+      "--veil": "rgba(241, 226, 198, .15)"
+    },
+    "dark": {
+      "--bg": "#1a110a",
+      "--card": "rgba(38, 27, 18, .72)",
+      "--text": "#f6ead7",
+      "--muted": "#b59d80",
+      "--line": "#4b3926",
+      "--hover": "rgba(255, 214, 160, .08)",
+      "--warn": "#ff6b4a",
+      "--accent": "#f2812e",
+      "--on-accent": "#1a110a",
+      "--card-line": "rgba(255, 176, 96, .2)",
+      "--tip": "#241a10",
+      "--veil": "rgba(20, 12, 6, .22)"
+    }
+  },
+  "chart": {
+    "ZCode": [
+      "#f2812e",
+      "#d45d00",
+      "#ffab66",
+      "#a84300",
+      "#ff8f43",
+      "#ffd2ad"
+    ],
+    "Codex": [
+      "#3b82f6",
+      "#1d4ed8",
+      "#93c5fd",
+      "#1e3a8a",
+      "#60a5fa",
+      "#bfdbfe"
+    ],
+    "Claude Code": [
+      "#22c55e",
+      "#15803d",
+      "#86efac",
+      "#166534",
+      "#4ade80",
+      "#bbf7d0"
+    ],
+    "other": "#a89478"
+  },
+  "mode": "auto",
+  "bg": {
+    "light": "bg-light.jpg",
+    "dark": "bg-dark.jpg"
+  }
+}
