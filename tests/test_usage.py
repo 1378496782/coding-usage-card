@@ -262,9 +262,11 @@ class FakeDataMixin:
             GIT_CACHE=self.root / "git-stats.json")  # 代码行数的缓存也放临时目录，不碰真的
         patcher.start()
         self.addCleanup(patcher.stop)
-        # 控制台的登录态和额度缓存也放临时目录：本机要是真的配过登录态，测试不能拿它去连外网
+        # 控制台的登录态和三个缓存文件（额度、按模型金额、可用性）也放临时目录：
+        # 本机要是真的配过登录态，测试不能拿它去连外网，也不能读写真的缓存
         gate = mock.patch.multiple(
             gateway, SESSION=self.root / "gateway-session.json", CACHE=self.root / "gateway-quota.json",
+            COST_CACHE=self.root / "gateway-cost.json", LIVE_CACHE=self.root / "gateway-live.json",
             LOCK=self.root / "gateway-session.lock")
         gate.start()
         self.addCleanup(gate.stop)
@@ -275,6 +277,9 @@ class FakeDataMixin:
         quota = server._quota  # 额度的后台查询状态也一样归零，不然上一条测试的“一分钟内不再查”会带过来
         quota.update({"tried": 0.0, "refreshing": False, "state": None, "reason": ""})
         self.addCleanup(quota.update, {"tried": 0.0, "refreshing": False, "state": None, "reason": ""})
+        stats = server._stats  # 金额和可用性的后台查询状态，同上
+        stats.update({"tried": 0.0, "refreshing": False, "state": None, "reason": ""})
+        self.addCleanup(stats.update, {"tried": 0.0, "refreshing": False, "state": None, "reason": ""})
 
     @staticmethod
     def by_day_model(items):
@@ -564,6 +569,64 @@ class DataTests(FakeDataMixin, unittest.TestCase):
         self.assertTrue(out[0].startswith(":bolt.fill: 0.0M | "), out[0])
         self.assertIn("刷新 | refresh=true", out)
 
+    def live_section(self, stats):
+        """给了 gateway.stats() 的结果，返回（标题行, “模型可用性”那一段的菜单行）
+
+        今日数固定是 100.0M；测试里没有登录态，额度那一段是空的，切片正好只剩可用性
+        """
+        fake = {"days": [day(0)], "usage": {"Codex": {day(0): [1, 100 * BIG, 0, 0, 0]}}}
+        with mock.patch.object(menubar, "fetch_usage", return_value=fake), \
+                mock.patch.object(gateway, "stats", return_value=stats):
+            out = menubar.build()
+        return out[0], out[3:out.index("今天最费 token 的会话 · ZCode") - 1]
+
+    def test_menubar_has_no_availability_section_when_not_configured(self):
+        _, section = self.live_section({"state": "unconfigured", "cost": None, "live": None,
+                                        "reason": "还没有登录态"})
+        self.assertEqual(section, [])
+        _, section = self.live_section({"state": "stale", "cost": None, "live": None,
+                                        "reason": "连不上控制台"})
+        self.assertEqual(section, [])  # 从没拿到过可用性，这一段整个不出现
+
+    def test_menubar_shows_availability(self):
+        live = {"state": "ok", "updated": f"{day(0)} 21:50:12",
+                "models": {"claude-opus-5-6": {"m5": 0.5, "m60": None},
+                           "gpt-6.3-astra-azure": {"m5": 1.0, "m60": 0.9}}}
+        title, section = self.live_section({"state": "ok", "reason": "", "cost": None, "live": live})
+        self.assertTrue(title.startswith(":bolt.fill: 100.0M | "), title)
+        self.assertEqual(section, [
+            "---", "模型可用性 · 近 5 分钟 / 近 60 分钟 · 更新于 21:50",
+            f"{'claude-opus-5-6':<24}{gateway.avail_text(0.5)} {gateway.avail_text(None)}"
+            f" | {menubar.MONO} {menubar.RED}",  # 近 5 分钟低于 75%，整行标红
+            f"{'gpt-6.3-astra-azure':<24}{gateway.avail_text(1.0)} {gateway.avail_text(0.9)} | {menubar.MONO}"])
+
+    def test_menubar_availability_when_stale(self):
+        # 顶着旧数：整段变灰，抬头写明原因和数是几点的，哪怕数值低也不标红
+        live = {"state": "stale", "updated": f"{day(1)} 09:05:00",
+                "models": {"claude-opus-5-6": {"m5": 0.1, "m60": None}}}
+        _, section = self.live_section({"state": "stale", "cost": None, "live": live,
+                                        "reason": "连不上控制台"})
+        self.assertEqual(section, [
+            "---",
+            f"模型可用性 · 没拿到新的（连不上控制台），下面是 {day(1)[5:]} 09:05 的数 | {menubar.DIM}",
+            f"{'claude-opus-5-6':<24}{gateway.avail_text(0.1)} {gateway.avail_text(None)}"
+            f" | {menubar.MONO} {menubar.DIM}"])
+
+    def test_menubar_survives_a_crash_in_the_stats_part(self):
+        fake = {"days": [day(0)], "usage": {"Codex": {day(0): [1, 100 * BIG, 0, 0, 0]}}}
+        with mock.patch.object(menubar, "fetch_usage", return_value=fake), \
+                mock.patch.object(gateway, "stats", side_effect=RuntimeError("boom")):
+            out = menubar.build()  # 可用性那块出什么岔子都不能把图标带倒
+        self.assertTrue(out[0].startswith(":bolt.fill: 100.0M | "), out[0])
+        self.assertIn("刷新 | refresh=true", out)
+        self.assertNotIn("模型可用性", "\n".join(out))
+        bad = {"state": "ok", "live": {"models": "坏的", "updated": "x"}}  # live 的内容认不出来
+        with mock.patch.object(menubar, "fetch_usage", return_value=fake), \
+                mock.patch.object(gateway, "stats", return_value=bad):
+            out = menubar.build()
+        self.assertTrue(out[0].startswith(":bolt.fill: 100.0M | "), out[0])
+        self.assertIn("刷新 | refresh=true", out)
+
     def test_code_week_matches_card(self):
         # 第 7 天前那一天的数在“近 7×24 小时”里，但不在“今天和前 6 个自然日”里，两边都不该算
         stats = {day(0): [2, 120, 30], day(1): [1, 10, 5], day(7): [9, 999, 999]}
@@ -594,11 +657,31 @@ Fake = types.SimpleNamespace(  # 假平台的共享状态，下面两台假主�
     summary=None,  # 不为空时额度接口原样返回它
     today=None,  # 不为空时按天用量接口原样返回它
     today_fail=0,  # 不为 0 时按天用量接口回这个状态码
+    requests=None,  # 不为空时可用性接口按 Fake.requests[windowMinutes] 原样返回
+    requests_fail=0,  # 不为 0 时可用性接口回这个状态码
+    rollup=None,  # 不为空时金额接口回 Fake.rollup(请求体)
+    rollup_fail=0,  # 不为 0 时金额接口回这个状态码
+    reject_stats=False,  # 为真时可用性和金额两个接口对谁都回 401
     refresh_reply=None,  # 不为空时换登录态接口回它，不给正常的那一对
     refresh_delay=0)  # 换登录态前先睡这么久，测锁用
 
 # 按天用量接口正常的回答：今天这一桶用了 $12.34
 TODAY = {"points": [{"time": "2026-11-30T16:00:00+00:00", "usedQuota": "12340000000", "requestCount": "372"}]}
+
+# 可用性接口正常的回答（windowMinutes 是窗口）：近 5 分钟里 opus 和 azure 有请求（azure 全成），
+# 近 60 分钟里只有 opus；窗口里没有请求的模型真接口不返回。金额以十亿分之一美元的整数字符串计数
+REQUESTS = {
+    5: {"windowMinutes": 5, "perModel": [
+        {"model": "claude-opus-5-6", "availability": 0.5, "avgSentMs": 1, "avgTtfbMs": 2, "avgTotalMs": 3},
+        {"model": "gpt-6.3-astra-azure", "availability": 1}]},
+    60: {"windowMinutes": 60, "perModel": [{"model": "claude-opus-5-6", "availability": 0.25}]},
+}
+# 按模型金额接口正常的回答：azure 今天 $12.34（372 次、失败 3 次），openai 的键带着大小写和空格
+ROLLUP = {"rows": [
+    {"key": "gpt-6.3-astra-azure", "usedQuota": "12340000000", "promptTokens": "1", "completionTokens": "2",
+     "requestCount": "372", "failedCount": "3"},
+    {"key": "GPT-6.3-Astra-OpenAI ", "usedQuota": "500000000", "requestCount": "10", "failedCount": "0"}],
+    "total": {}}
 
 
 def timeseries_body():
@@ -624,7 +707,8 @@ class FakePlatform(http.server.BaseHTTPRequestHandler):
             return
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         auth = self.headers.get("Authorization")
-        Fake.seen.append((self.path, auth, json.loads(body or b"null")))
+        payload = json.loads(body or b"null")
+        Fake.seen.append((self.path, auth, payload))
         token = (auth or "").replace("Bearer ", "", 1)
         if self.path == "/api/v3/user/refresh":
             time.sleep(Fake.refresh_delay)
@@ -649,6 +733,21 @@ class FakePlatform(http.server.BaseHTTPRequestHandler):
                 self.reply(200, TODAY if Fake.today is None else Fake.today)
             else:
                 self.reply(401, {"error": "Invalid signature"})
+        elif self.path == "/api/v1/stats/requests":
+            if Fake.reject_stats or token != Fake.valid[0]:
+                self.reply(401, {"error": "Invalid signature"})
+            elif Fake.requests_fail:
+                self.reply(Fake.requests_fail, {"error": "boom"})
+            else:
+                self.reply(200, REQUESTS[payload["windowMinutes"]] if Fake.requests is None
+                           else Fake.requests[payload["windowMinutes"]])
+        elif self.path == "/api/v1/stats/usage-rollup":
+            if Fake.reject_stats or token != Fake.valid[0]:
+                self.reply(401, {"error": "Invalid signature"})
+            elif Fake.rollup_fail:
+                self.reply(Fake.rollup_fail, {"error": "boom"})
+            else:
+                self.reply(200, ROLLUP if Fake.rollup is None else Fake.rollup(payload))
 
     def reply(self, status, data):
         payload = json.dumps(data).encode()
@@ -667,7 +766,8 @@ class FakeLoginApi(FakePlatform):
 
 
 class FakeQuotaApi(FakePlatform):
-    allowed = ("/api/v1/usage/quota-summary", "/api/v1/usage/timeseries")
+    allowed = ("/api/v1/usage/quota-summary", "/api/v1/usage/timeseries",
+               "/api/v1/stats/requests", "/api/v1/stats/usage-rollup")
 
 
 class GatewayTests(unittest.TestCase):
@@ -685,6 +785,8 @@ class GatewayTests(unittest.TestCase):
             self.addCleanup(srv.shutdown)
         for name, value in (("seen", []), ("issued", 10), ("reject_quota", False), ("summary", None),
                             ("today", None), ("today_fail", 0),
+                            ("requests", None), ("requests_fail", 0),
+                            ("rollup", None), ("rollup_fail", 0), ("reject_stats", False),
                             ("refresh_reply", None), ("refresh_delay", 0),
                             ("valid", (jwt(time.time() + 3600), "r1"))):
             setattr(Fake, name, value)
@@ -693,6 +795,7 @@ class GatewayTests(unittest.TestCase):
             gateway, BASE=f"http://127.0.0.1:{quota.server_address[1]}",
             MANAGEMENT=f"http://127.0.0.1:{login.server_address[1]}",
             SESSION=self.root / "gateway-session.json", CACHE=self.root / "gateway-quota.json",
+            COST_CACHE=self.root / "gateway-cost.json", LIVE_CACHE=self.root / "gateway-live.json",
             LOCK=self.root / "gateway-session.lock",
             OPENER=urllib.request.build_opener(urllib.request.ProxyHandler({})))  # 不走系统代理，直连本机
         patcher.start()
@@ -971,14 +1074,247 @@ class GatewayTests(unittest.TestCase):
         self.sign_in()
         code, text = run()
         self.assertEqual(code, 0)
+        # 更新于那一行后面还有可用性和金额两段（见下一条测试），这里只看额度自己的三行
         self.assertRegex(text, r"账面余额  \$239\.25\n已用额度  \$209\.58\n今日已用  \$12\.34\n"
-                              r"更新于    \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\n$")
+                              r"更新于    \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\n")
         Fake.today_fail = 503  # 今天这个数拿不到：余额照常打印，今天那行写明拿不到
         code, text = run()
         self.assertEqual(code, 0)
         self.assertIn("今日已用  拿不到\n", text)
         gateway.SESSION.unlink()
         self.assertEqual(run(), (1, "还没有登录态\n"))
+
+    def test_day_range_counts_back_from_today(self):
+        midnight = datetime.datetime(2026, 12, 1, tzinfo=BJ)  # 北京时间 12-01 的 0 点
+        self.assertEqual(gateway.day_range(7, midnight.timestamp()),
+                         ("2026-11-25T00:00:00+08:00", "2026-12-02T00:00:00+08:00"))  # 今天和前面 6 天，止是明天 0 点
+        self.assertEqual(gateway.day_range(1, midnight.timestamp() - 1),
+                         ("2026-11-30T00:00:00+08:00", "2026-12-01T00:00:00+08:00"))  # 前一秒还是 11-30 那一天
+        self.assertEqual(gateway.today_range(), gateway.day_range(1))  # 今天就是一天的窗口
+
+    def test_stats_reads_availability_and_model_cost(self):
+        self.sign_in()
+        got = gateway.stats()
+        self.assertEqual((got["state"], got["reason"]), ("ok", ""))
+        # 窗口里没有请求的模型记成 None：5 分钟里只有 opus 和 azure 有，60 分钟里只有 opus
+        self.assertEqual(got["live"]["models"], {
+            "claude-opus-5-6": {"m5": 0.5, "m60": 0.25},
+            "claude-sonnet-5-6": {"m5": None, "m60": None},
+            "gpt-6.3-astra": {"m5": None, "m60": None},
+            "gpt-6.3-astra-azure": {"m5": 1.0, "m60": None},
+            "gpt-6.3-astra-openai": {"m5": None, "m60": None}})
+        self.assertEqual(got["live"]["state"], "ok")
+        self.assertEqual(got["cost"]["days"]["1"]["gpt-6.3-astra-azure"],
+                         {"usd": 12.34, "requests": 372, "failed": 3})  # 十亿分之一美元的整数字符串换算成美元
+        self.assertEqual(got["cost"]["days"]["1"]["gpt-6.3-astra-openai"],
+                         {"usd": 0.5, "requests": 10, "failed": 0})  # 键转成小写、去掉首尾空格
+        self.assertEqual(set(got["cost"]["days"]), {"1", "7", "30"})  # 今天、近 7 天、近 30 天各查一次
+        # 可用性先查（它是实时的），金额在后
+        self.assertEqual(self.paths(), ["/api/v1/stats/requests"] * 2 + ["/api/v1/stats/usage-rollup"] * 3)
+        self.assertEqual([auth for _, auth, _ in Fake.seen], [f"Bearer {Fake.valid[0]}"] * 5)  # 同一个令牌
+        self.assertEqual([body for path, _, body in Fake.seen if path == "/api/v1/stats/requests"], [
+            {"windowMinutes": 5, "models": list(gateway.WATCH), "skipChannelStats": True, "group": "default"},
+            {"windowMinutes": 60, "models": list(gateway.WATCH), "skipChannelStats": True, "group": "default"}])
+        fields = {"groups": ["default"], "openIds": [], "tokens": [], "models": [], "channels": [],
+                  "dimension": "model", "orderBy": "usedQuota", "limit": 500, "seriesRows": 0}
+        self.assertEqual([body for path, _, body in Fake.seen if path == "/api/v1/stats/usage-rollup"],
+                         [{"startTime": start, "endTime": end, **fields} for start, end in
+                          (gateway.day_range(1), gateway.day_range(7), gateway.day_range(30))])
+        # 拿到的数记进两个缓存，断网时顶着用
+        self.assertEqual(set(gateway.read_cost()["days"]), {"1", "7", "30"})
+        self.assertEqual(gateway.read_live()["models"]["claude-opus-5-6"], {"m5": 0.5, "m60": 0.25})
+
+    def test_watched_models_come_from_the_env(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop("WATCH_MODELS", None)  # 本机 .env 里读进来的，不许影响这条测试
+            self.assertEqual(gateway.watched(), gateway.WATCH)  # 没设就是 gateway.WATCH 这五个
+            os.environ["WATCH_MODELS"] = " a , b，c ,, "
+            self.assertEqual(gateway.watched(), ("a", "b", "c"))  # 中英文逗号都认，空项丢掉
+
+    def test_unreadable_availability_is_none_not_a_wrong_number(self):
+        # 可用性不是 0~1 的小数（百分数、字符串、布尔、NaN、空）就当这个窗口里没有请求，
+        # 宁可不出数也不能把 50 当成 5000% 显示出去
+        self.sign_in()
+        rows = [{"model": "claude-opus-5-6", "availability": 0.5},
+                {"model": "gpt-6.3-astra-azure", "availability": 1}]
+        for value in (50, "0.5", True, float("nan"), None):
+            with self.subTest(value=value):
+                gateway.LIVE_CACHE.unlink(missing_ok=True)  # 上一轮刚查过，删掉才会真的再查
+                Fake.requests = {5: {"perModel": [dict(rows[0], availability=value), rows[1]]},
+                                 60: {"perModel": [{"model": "claude-opus-5-6", "availability": 0.25}]}}
+                got = gateway.stats()
+                self.assertEqual(got["live"]["models"]["claude-opus-5-6"], {"m5": None, "m60": 0.25})
+                self.assertEqual(got["live"]["models"]["gpt-6.3-astra-azure"], {"m5": 1.0, "m60": None})
+                self.assertEqual(got["state"], "ok")
+        # 缺 availability 字段也是这一行认不出来：只跳过这一行，别的模型照常（和金额那边一样是行级处理）
+        gateway.LIVE_CACHE.unlink(missing_ok=True)
+        Fake.requests = {5: {"perModel": [{"model": "claude-opus-5-6"}, rows[1]]},
+                         60: {"perModel": [{"model": "claude-opus-5-6", "availability": 0.25}]}}
+        got = gateway.stats()
+        self.assertEqual(got["live"]["models"]["claude-opus-5-6"], {"m5": None, "m60": 0.25})
+        self.assertEqual(got["live"]["models"]["gpt-6.3-astra-azure"], {"m5": 1.0, "m60": None})
+        self.assertEqual(got["state"], "ok")
+        # 有返回却一行都认不出来（比如控制台升级后改成了百分数）才是整块没拿到：不写缓存、标成 stale，
+        # 不然页面上是一排“没有请求”，看不出接口变了
+        gateway.LIVE_CACHE.unlink(missing_ok=True)
+        Fake.requests = {5: {"perModel": [dict(rows[0], availability=50), dict(rows[1], availability=100)]},
+                         60: {"perModel": [{"model": "claude-opus-5-6", "availability": 25}]}}
+        got = gateway.stats()
+        self.assertEqual((got["state"], got["live"]), ("stale", None))
+        self.assertIn("认不出来", got["reason"])
+        self.assertFalse(gateway.LIVE_CACHE.exists())
+
+    def test_unreadable_cost_rows_are_skipped(self):
+        # 一行金额认不出来就跳过这一行，那个模型不标金额，别的模型和别的天数不受牵连
+        self.sign_in()
+        Fake.rollup = lambda body: {"rows": [
+            {"key": "bad-string", "usedQuota": "1.5", "requestCount": "1", "failedCount": "0"},   # 不是十亿分之一美元
+            {"key": "bad-float", "usedQuota": 1.5, "requestCount": "1", "failedCount": "0"},      # 小数会被 int 截断
+            {"key": "bad-null", "usedQuota": None, "requestCount": "1", "failedCount": "0"},      # 缺数
+            {"key": "bad-missing", "usedQuota": "100"},                                           # 缺 requestCount
+            {"key": "good", "usedQuota": "1000000000", "requestCount": "2", "failedCount": "0"}],
+            "total": {}}
+        got = gateway.stats()
+        self.assertEqual(got["state"], "ok")
+        for window in ("1", "7", "30"):
+            self.assertEqual(got["cost"]["days"][window], {"good": {"usd": 1.0, "requests": 2, "failed": 0}})
+        # 读得出来但都是 0（只有失败请求的行）是真的没用：不算金额，也不算认不出来
+        gateway.COST_CACHE.unlink()  # 刚查过，删掉才会再查
+        Fake.rollup = lambda body: {"rows": [
+            {"key": "glm-5.3-flash", "usedQuota": "0", "requestCount": "0", "failedCount": "67"}], "total": {}}
+        got = gateway.stats()
+        self.assertEqual((got["state"], got["cost"]["days"]["1"]), ("ok", {}))
+        # 有返回却一行都认不出来（控制台升级后字段改了名）才是整块没拿到：不能显示成“没有金额”
+        gateway.COST_CACHE.unlink()
+        Fake.rollup = lambda body: {"rows": [{"key": "good", "quota": "1000000000"}], "total": {}}
+        got = gateway.stats()
+        self.assertEqual((got["state"], got["cost"]), ("stale", None))
+        self.assertIn("认不出来", got["reason"])
+        self.assertFalse(gateway.COST_CACHE.exists())
+
+    def test_stats_says_stale_when_it_cannot_be_recognized(self):
+        # 接口返回的内容认不出来：那一部分不写缓存、当没拿到，另一部分照常
+        self.sign_in()
+        Fake.requests = {5: {"perModel": "x"}, 60: {"perModel": []}}  # perModel 不是列表
+        got = gateway.stats()
+        self.assertEqual(got["state"], "stale")
+        self.assertIn("认不出来", got["reason"])
+        self.assertIsNone(got["live"])
+        self.assertFalse(gateway.LIVE_CACHE.exists())
+        self.assertTrue(gateway.COST_CACHE.exists())  # 金额没受牵连
+        Fake.requests = None
+        gateway.COST_CACHE.unlink()  # 让金额也重查一遍
+        Fake.rollup = lambda body: {"rows": "x", "total": {}}  # rows 不是列表
+        got = gateway.stats()
+        self.assertEqual(got["state"], "stale")
+        self.assertIn("认不出来", got["reason"])
+        self.assertIsNone(got["cost"])
+        self.assertFalse(gateway.COST_CACHE.exists())
+        self.assertTrue(gateway.LIVE_CACHE.exists())
+
+    def test_stats_refreshes_only_what_is_outdated(self):
+        self.sign_in()
+        gateway.stats()
+        self.assertEqual(len(Fake.seen), 5)  # 第一回两个缓存都过期：可用性两个、金额三个
+        gateway.stats()
+        self.assertEqual(len(Fake.seen), 5)  # 都在有效期内，一个请求都不发
+        t = time.time()
+        os.utime(gateway.LIVE_CACHE, (t - 61, t - 61))  # 只让可用性过期（有效期 30 秒）
+        gateway.stats()
+        self.assertEqual(self.paths()[-2:], ["/api/v1/stats/requests"] * 2)
+        os.utime(gateway.COST_CACHE, (t - 601, t - 601))  # 只让金额过期（有效期 10 分钟，可用性上一轮刚查过）
+        gateway.stats()
+        self.assertEqual(self.paths()[-3:], ["/api/v1/stats/usage-rollup"] * 3)
+        self.assertEqual(len(Fake.seen), 10)
+
+    def test_stats_401_means_refresh_then_retry(self):
+        self.sign_in(access=jwt(time.time() + 3600))  # 看着没过期，服务端不认
+        got = gateway.stats()
+        self.assertEqual(got["state"], "ok")
+        self.assertEqual(self.paths(), ["/api/v1/stats/requests", "/api/v3/user/refresh",
+                                        "/api/v1/stats/requests", "/api/v1/stats/requests",
+                                        "/api/v1/stats/usage-rollup", "/api/v1/stats/usage-rollup",
+                                        "/api/v1/stats/usage-rollup"])  # 换一次登录态，整个 run 从头再来
+        self.assertEqual(gateway.read_session(),  # 新的一对存回文件
+                         {"accessToken": Fake.valid[0], "refreshToken": "r11"})
+
+    def test_still_401_on_stats_is_expired(self):
+        self.sign_in()
+        Fake.reject_stats = True
+        got = gateway.stats()
+        self.assertEqual(set(got), {"state", "cost", "live", "reason"})
+        self.assertEqual(got["state"], "expired")
+        self.assertIsNone(got["cost"])
+        self.assertIsNone(got["live"])
+        self.assertEqual(len(Fake.seen), 3)  # 查、换、再查，到此为止
+
+    def test_stats_offline_shows_the_last_numbers(self):
+        self.sign_in()
+        first = gateway.stats()
+        self.assertEqual(first["state"], "ok")
+        t = time.time()
+        for path in (gateway.COST_CACHE, gateway.LIVE_CACHE):  # 让两部分都过期，这次才会真的去查
+            os.utime(path, (t - 601, t - 601))
+        with mock.patch.object(gateway, "BASE", f"http://127.0.0.1:{self.closed_port()}"):
+            got = gateway.stats()
+            self.assertEqual((got["state"], got["reason"]), ("stale", "连不上控制台"))
+            self.assertEqual(got["cost"], {**first["cost"], "state": "stale"})  # 顶着上一次的数
+            self.assertEqual(got["live"], {**first["live"], "state": "stale"})
+            gateway.COST_CACHE.unlink()
+            gateway.LIVE_CACHE.unlink()
+            got = gateway.stats()
+            self.assertEqual(got["state"], "stale")
+            self.assertIsNone(got["cost"])  # 从没拿到过就没有数
+            self.assertIsNone(got["live"])
+
+    def test_stats_without_configuration(self):
+        self.assertEqual(gateway.stats(), {"state": "unconfigured", "cost": None, "live": None,
+                                           "reason": "还没有登录态"})
+        self.assertEqual(Fake.seen, [])
+        self.sign_in()
+        with mock.patch.multiple(gateway, BASE="console.example.com"):  # 地址不像网址，一样当没配置
+            got = gateway.stats()
+        self.assertEqual((got["state"], got["cost"], got["live"]), ("unconfigured", None, None))
+        self.assertIn("GATEWAY_URL", got["reason"])
+        self.assertEqual(Fake.seen, [])
+
+    def test_stats_stop_when_the_console_is_too_slow(self):
+        self.sign_in()
+        with mock.patch.object(gateway, "BUDGET", 0.0):  # 一秒预算都不给，还没发请求就放弃
+            got = gateway.stats()
+        self.assertEqual((got["state"], got["reason"]), ("stale", "控制台太慢，没查完"))
+        self.assertEqual(Fake.seen, [])
+
+    def test_cli_prints_availability_and_cost(self):
+        def run():
+            out = io.TextIOWrapper(io.BytesIO(), encoding="utf-8")  # main() 要 reconfigure，StringIO 没有
+            code = 0
+            with redirect_stdout(out):
+                try:
+                    gateway.main()
+                except SystemExit as e:
+                    code = e.code
+            out.flush()
+            return code, out.buffer.getvalue().decode()
+
+        self.sign_in()
+        code, text = run()
+        self.assertEqual(code, 0)
+        self.assertRegex(text, r"更新于    \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\n"
+                              r"模型可用性 · 近 5 分钟 / 近 60 分钟 · 更新于 \d{2}:\d{2}\n")
+        lines = text.splitlines()
+        self.assertIn(f"  {'claude-opus-5-6':<24}{gateway.avail_text(0.5)} {gateway.avail_text(0.25)}",
+                      lines)  # 也就是 "  claude-opus-5-6          50.0%  25.0%"
+        self.assertTrue(any(line.startswith("按模型金额（美元）") for line in lines), text)
+        self.assertTrue(any("$12.34" in line for line in lines), text)
+        t = time.time()
+        os.utime(gateway.COST_CACHE, (t - 601, t - 601))  # 只让金额过期，这次才会再查
+        Fake.rollup_fail = 500
+        code, text = run()
+        self.assertEqual(code, 0)  # 可用性和金额拿不到不影响退出码
+        heading = next(line for line in text.splitlines() if line.startswith("按模型金额"))
+        self.assertIn("没拿到新的", heading)  # 顶着的还是上一次的数，抬头写明
+        self.assertIn("HTTP 500", heading)
 
 
 class HttpTests(FakeDataMixin, unittest.TestCase):
@@ -1015,6 +1351,8 @@ class HttpTests(FakeDataMixin, unittest.TestCase):
         self.assertNotIn("computed", data)  # 内部字段，只用来生成 updated
         self.assertEqual(data["models"]["glm-5.4"]["ZCode"][day(1)], [1, 100, 800, 100, 50])
         self.assertIsNone(data["quota"])  # 没配控制台（测试里没有登录态）：额度这一块没有，也不发请求
+        self.assertIsNone(data["stats"])  # 按模型的金额和可用性也一样没有，也不发请求
+        self.assertFalse(data["stats_pending"])
 
     def test_chart_page_and_script(self):
         status, ctype, body = self.get("/chart")
@@ -1022,6 +1360,8 @@ class HttpTests(FakeDataMixin, unittest.TestCase):
         self.assertIn(b"/static/echarts.min.js", body)
         self.assertIn(b"function quotaSpan", body)  # 合计行右端的控制台额度
         self.assertIn(b"function todayQuota", body)  # 今日卡片里的今日已用
+        self.assertIn(b"function liveStrip", body)  # 模型可用性那一条
+        self.assertIn(b"function costOf", body)  # 排行和明细里按模型的金额
         status, ctype, body = self.get("/static/echarts.min.js")
         self.assertEqual((status, "javascript" in ctype, len(body) > 900_000), (200, True, True))
 
@@ -1097,6 +1437,81 @@ class HttpTests(FakeDataMixin, unittest.TestCase):
         with mock.patch.object(server, "_refresh_quota"):
             data = json.loads(self.get("/data.json")[2])
         self.assertEqual(data["quota"], {"state": "expired", "reason": "续期被拒（HTTP 401）"})
+
+    def test_data_json_has_stats_from_the_gateway_cache(self):
+        # 图表页读的是 gateway 的两个缓存文件，和额度一样：菜单栏图标查的时候会写，两边不用各查各的
+        cost = {"days": {"1": {"gpt-x": {"usd": 1.5, "requests": 2, "failed": 0}}},
+                "updated": "2026-12-23 23:50:01"}
+        live = {"models": {"m": {"m5": 0.5, "m60": None}}, "updated": "2026-12-23 23:55:02"}
+        write(gateway.COST_CACHE, json.dumps(cost).encode())
+        write(gateway.LIVE_CACHE, json.dumps(live).encode())
+        with mock.patch.object(server, "_refresh_stats") as refresh:
+            data = json.loads(self.get("/data.json")[2])
+        self.assertEqual(data["stats"], {"cost": {**cost, "state": "ok"}, "live": {**live, "state": "ok"},
+                                         "reason": ""})
+        self.assertFalse(data["stats_pending"])  # 缓存是刚写的，不用再查
+        refresh.assert_not_called()
+        gateway.COST_CACHE.write_bytes("坏掉的缓存".encode())  # 缓存坏了就当没有，也不报错
+        gateway.LIVE_CACHE.write_bytes("坏掉的缓存".encode())
+        with mock.patch.object(server, "_refresh_stats"):
+            self.assertIsNone(json.loads(self.get("/data.json")[2])["stats"])
+
+    def test_data_json_refreshes_stale_stats_in_background(self):
+        live = {"models": {"m": {"m5": 0.5, "m60": None}}, "updated": "2026-12-23 23:55:02"}
+        write(gateway.LIVE_CACHE, json.dumps(live).encode(), mtime=time.time() - 31)  # 过了 30 秒的有效期
+        write(gateway.COST_CACHE, json.dumps({"days": {"1": {}}, "updated": "2026-12-23 23:50:01"}).encode())
+        calls = []
+        fresh = {"models": {"m": {"m5": 0.9, "m60": 0.8}}, "updated": "2026-12-24 00:30:00"}
+
+        def stats():  # 和真的 gateway.stats() 一样：查到了就把缓存文件盖掉
+            calls.append(1)
+            write(gateway.LIVE_CACHE, json.dumps(fresh).encode())
+            return {"state": "ok", "cost": None, "live": {**fresh, "state": "ok"}, "reason": ""}
+
+        with mock.patch.object(gateway, "stats", side_effect=stats):
+            data = json.loads(self.get("/data.json")[2])
+            self.assertEqual((data["stats"]["live"]["state"], data["stats"]["cost"]["state"]),
+                             ("stale", "ok"))  # 旧的立刻给，同时标着“更新中”
+            self.assertTrue(data["stats_pending"])
+            for _ in range(500):  # 等后台线程查完
+                if calls and not server._stats["refreshing"]:
+                    break
+                time.sleep(0.01)
+            data = json.loads(self.get("/data.json")[2])
+            self.assertEqual(data["stats"]["live"], {**fresh, "state": "ok"})  # 页面过一会儿再来取就是新的
+            self.assertFalse(data["stats_pending"])
+            self.get("/data.json")
+            self.assertEqual(calls, [1])  # 都新鲜了，不再查
+
+    def test_data_json_does_not_hammer_the_gateway_when_stats_stay_stale(self):
+        # 一直拿不到新的（断网）：缓存始终是旧的，页面又每 1.2 秒来取一次，后台最多 30 秒查一次
+        write(gateway.LIVE_CACHE, json.dumps({"models": {}, "updated": "2026-12-23 23:55:02"}).encode(),
+              mtime=time.time() - 31)
+        write(gateway.COST_CACHE, json.dumps({"days": {"1": {}}, "updated": "2026-12-23 23:50:01"}).encode())
+        with mock.patch.object(server, "_refresh_stats",
+                               side_effect=lambda: server._stats.update(refreshing=False)) as refresh:
+            first = json.loads(self.get("/data.json")[2])
+            for _ in range(500):
+                if not server._stats["refreshing"]:
+                    break
+                time.sleep(0.01)
+            for _ in range(5):
+                again = json.loads(self.get("/data.json")[2])
+            self.assertEqual(refresh.call_count, 1)
+        self.assertTrue(first["stats_pending"])  # 正在查：页面会再来取
+        self.assertFalse(again["stats_pending"])  # 查过了还是旧的：不再让页面空转
+        self.assertEqual(again["stats"]["live"]["state"], "stale")
+
+    def test_data_json_hides_stats_when_login_expired(self):
+        # 登录态是同一份：额度失效了，可用性和金额也一样不给旧数
+        write(gateway.COST_CACHE, json.dumps({"days": {"1": {}}, "updated": "2026-12-23 23:50:01"}).encode())
+        write(gateway.LIVE_CACHE, json.dumps({"models": {}, "updated": "2026-12-23 23:55:02"}).encode())
+        with mock.patch.object(server, "_refresh_stats"):
+            server._stats.update(state="expired", reason="续期被拒（HTTP 401）")
+            self.assertIsNone(json.loads(self.get("/data.json")[2])["stats"])
+            server._stats.update(state=None, reason="")
+            server._quota.update(state="expired", reason="续期被拒（HTTP 401）")
+            self.assertIsNone(json.loads(self.get("/data.json")[2])["stats"])
 
     def test_root_redirects_to_chart(self):
         conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)

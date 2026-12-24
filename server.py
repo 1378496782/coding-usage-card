@@ -8,7 +8,7 @@
     用量清单（近 7 天合计里的 Claude Code 用量）
   - 本机 git 仓库的提交统计（代码增删行数），找哪些仓库见 find_repos()
   - GLM 网关控制台的额度（账面余额、已用额度、今日已用）：由 gateway.py 去查，这里不自己发请求，
-    只把它的缓存给图表页，见 quota_now()
+    只把它的缓存给图表页，见 quota_now()。按模型的金额和盯着的那几个模型的可用性也一样，见 stats_now()
 
 两个进程共用这一个文件：
   - feishu_link_preview.py 是飞书签名卡的回调，直接 import 这里的 get_data()，
@@ -52,6 +52,7 @@ CACHE_TTL = 60  # 数据缓存秒数
 USAGE_DAYS = 30  # 图表数据覆盖的天数
 QUOTA_TTL = 120  # 秒。控制台额度的缓存过了这么久，先把旧的给出去，后台再查
 QUOTA_RETRY = 60  # 秒。后台查额度最多这么久一次，断网时别跟着页面的请求一次次去试
+STATS_RETRY = 30  # 秒。后台查按模型的金额和可用性最多这么久一次，同上
 GIT_CACHE = HERE / ".cache" / "git-stats.json"  # 代码增删行数的缓存，见 git_daily()
 GIT_CACHE_TTL = 1800  # 秒。提交不会那么频繁，半小时算一次就够
 CHART = HERE / "chart.html"
@@ -61,6 +62,7 @@ _cache = {"ts": 0.0, "data": None}
 _usage_cache = {"ts": 0.0, "data": None, "refreshing": False}
 _usage_lock = threading.Lock()  # 只用来保证后台重算同一时刻只跑一个
 _quota = {"tried": 0.0, "refreshing": False, "state": None, "reason": ""}  # 见 quota_now()
+_stats = {"tried": 0.0, "refreshing": False, "state": None, "reason": ""}  # 见 stats_now()
 
 
 def q_all(sql: str, params=()):
@@ -574,6 +576,44 @@ def quota_now():
     return ({**data, "state": "ok"} if data else None), updating
 
 
+def _refresh_stats():
+    """在后台查一次按模型的金额和可用性，查到了 gateway 会写它的两个缓存文件。结果的状态记在 _stats 里"""
+    try:
+        result = gateway.stats()
+        _stats.update(state=result["state"], reason=result.get("reason", ""))
+    except Exception as e:  # noqa: BLE001
+        print(f"[stats] 后台查询失败: {type(e).__name__}: {e}", flush=True)
+    finally:
+        _stats["refreshing"] = False
+
+
+def stats_now():
+    """按模型的金额和盯着的那几个模型的可用性，给图表页用：(数据或 None, 是不是正在后台查)
+
+    数据是 {"cost": {"days", "updated", "state"}, "live": {"models", "updated", "state"}, "reason"}，读的是
+    gateway 的两个缓存文件（COST_CACHE、LIVE_CACHE），菜单栏图标每 5 分钟查的时候也会写它们。可用性是
+    实时的、金额每 10 分钟一批，哪部分过了自己的有效期（gateway.outdated()）就像额度一样不等人：先把旧的
+    给出去，同时在后台再查，那一部分的 state 是 stale。没配、登录态失效时是 None，页面上那一条和金额都
+    不显示。
+    """
+    data = gateway.cached_stats()
+    updating = _stats["refreshing"]  # 上一个请求启动的查询还没完
+    stale = gateway.outdated()
+    if stale and time.time() - _stats["tried"] > STATS_RETRY and not updating:
+        _stats.update(tried=time.time(), refreshing=True)
+        updating = True
+        try:
+            threading.Thread(target=_refresh_stats, daemon=True).start()
+        except RuntimeError:  # 起不了线程（极少见），别让 refreshing 一直挂着
+            _stats["refreshing"] = False
+    if _stats["state"] in ("expired", "unconfigured") or _quota["state"] == "expired":
+        return None, updating
+    if not (data["cost"] or data["live"]):
+        return None, updating
+    data["reason"] = _stats["reason"] if stale else ""
+    return data, updating
+
+
 def chart_version() -> str:
     """chart.html 的版本号。页面发现它变了就重新加载自己，浮层里跟着换成新页面"""
     try:
@@ -652,17 +692,20 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 data = usage_daily()
                 quota, updating = quota_now()
+                stats, stats_updating = stats_now()
             except Exception as e:  # noqa: BLE001
                 self.send_error(503, f"data unavailable: {e}")
                 return
             # updated 是数据算出来的时刻，不是回这个响应的时刻：stale 为真时两者差着一会儿
-            payload = {**data, "quota": quota,
+            payload = {**data, "quota": quota, "stats": stats,
                        "updated": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(data["computed"])),
                        "chart_version": chart_version()}
             del payload["computed"]
             # 额度正在后台查也算“更新中”，页面看到 stale 会过 1.2 秒再来取一次。
             # 手里连旧数都没有时（没配置）不算，免得页面白等一轮
             payload["stale"] = data["stale"] or (updating and quota is not None)
+            # 可用性和金额在后台查时也让页面过一会儿再来取，但那是另两个接口的事，右上角不写“更新中”
+            payload["stats_pending"] = stats_updating and stats is not None
             self.send_bytes(json.dumps(payload).encode("utf-8"),
                             "application/json; charset=utf-8")
         elif path == "/chart":

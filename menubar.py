@@ -6,7 +6,8 @@
 两边严格同一个数；服务没在跑（重启中、手动停了）就退回自己算，图标照常，只是左键没东西可弹。
 
 配了控制台地址和登录态（见 gateway.py）的话，标题后面再跟一个账面余额，右键菜单里多一段
-“GLM 网关额度”，账面余额和已用额度都有；没配就没有这一段，和以前一样。
+“GLM 网关额度”，账面余额和已用额度都有；再往下一段“模型可用性”，盯着的几个模型近 5 分钟、
+近 60 分钟的可用性各一行。没配就没有这两段，和以前一样。
 
 安装:
   1. brew install --cask swiftbar，打开一次，在设置里看它的插件目录
@@ -110,6 +111,28 @@ def quota_lines(quota):
     return ["---", f"GLM 网关额度 · 更新于 {clock(quota['updated'])}", *rows, link]
 
 
+def live_lines(stats):
+    """菜单里“模型可用性”那一段，开头是分隔线。没配登录态、登录态失效、还没拿到过时是空的，这一段不出现
+
+    输入是 gateway.stats() 的结果。盯着的模型每个一行：近 5 分钟、近 60 分钟的可用性，有一个低于 75%
+    整行标红，那个窗口里没有请求的写 —。这次没换成新的（stale）时整段变灰，抬头里写明原因和数是几点的；
+    登录态失效时额度那一段已经标红提示了，这里不重复。
+    """
+    live = stats.get("live")
+    if not isinstance(live, dict):
+        return []
+    stale = live.get("state") == "stale"
+    head = (f"模型可用性 · 没拿到新的（{stats.get('reason')}），下面是 {clock(live['updated'])} 的数"
+            if stale else f"模型可用性 · 近 5 分钟 / 近 60 分钟 · 更新于 {clock(live['updated'])}")
+    rows = []
+    for name, value in live["models"].items():
+        m5, m60 = (value or {}).get("m5"), (value or {}).get("m60")
+        low = any(v is not None and v < gateway.LOW_AVAILABILITY for v in (m5, m60))
+        rows.append(f"{name:<24}{gateway.avail_text(m5)} {gateway.avail_text(m60)}"
+                    f" | {(MONO + ' ' + (DIM if stale else RED if low else '')).rstrip()}")
+    return ["---", f"{head} | {DIM}" if stale else head, *rows]
+
+
 def build():
     fmt = server.fmt_tokens
     try:  # 服务在跑就用它的缓存，和图表页严格同源；没起就自己算，图标不依赖服务
@@ -126,12 +149,16 @@ def build():
         quota = gateway.current()
     except Exception:  # noqa: BLE001
         quota = {}
+    try:  # 盯着的模型的可用性也在那上面，同理
+        live = live_lines(gateway.stats())
+    except Exception:  # noqa: BLE001
+        live = []
     balance = quota.get("remain")
     shown = f" · {gateway.money(balance)}" if balance is not None else ""
     # 余额不足才标红，而且数得是刚拿到的：断网时顶着的旧数不变红
     low = f" {RED}" if balance is not None and quota.get("state") == "ok" and balance < gateway.LOW_BALANCE else ""
     lines = [f":bolt.fill: {fmt(total_m)}{shown} | {CHART}{low}", "---",
-             f"左键看图表 · 更新于 {updated} | {DIM}", *quota_lines(quota)]
+             f"左键看图表 · 更新于 {updated} | {DIM}", *quota_lines(quota), *live]
     try:  # 这一块读不到不影响下面的
         lines += ["---", "今天最费 token 的会话 · ZCode"]
         for i, (title, _, tokens) in enumerate(server.q_all(SQL_SESSIONS), 1):

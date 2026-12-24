@@ -8,6 +8,13 @@
   POST <控制台>/api/v1/usage/timeseries
                                 按北京时间的自然日分桶，今天这一桶的 usedQuota 就是今日已用，
                                 和控制台「用量」页是同一个数
+  POST <控制台>/api/v1/stats/usage-rollup
+                                按模型的金额，图表页的排行和「今天的模型」每行后面标的美元数
+  POST <控制台>/api/v1/stats/requests
+                                盯着的那几个模型近 5 分钟、近 60 分钟的可用性
+
+按模型的金额和可用性记在另外两个缓存文件里，和额度分开过期（金额每 10 分钟汇总一批，可用性是实时的），
+见 fetch_stats()。金额是网关按你的账号记的，不只是这台 Mac；没走网关的模型（ZCode 里的 GLM 系列）没有。
 
 管理接口只认控制台登录后签发的登录态（飞书登录），推理用的 sk- 密钥不行。登录态是两个令牌，
 2026-11-29 实测的时间如下：
@@ -53,10 +60,18 @@ HERE = Path(__file__).resolve().parent
 ENV = HERE / ".env"  # 控制台和登录服务的地址放这儿，只放本机，不进 git
 SESSION = HERE / ".cache" / "gateway-session.json"  # 登录态
 CACHE = HERE / ".cache" / "gateway-quota.json"  # 上一次拿到的数，这次没拿到时顶着用
+COST_CACHE = HERE / ".cache" / "gateway-cost.json"  # 上一次拿到的按模型金额，见 model_cost()
+LIVE_CACHE = HERE / ".cache" / "gateway-live.json"  # 上一次拿到的可用性，见 availability()
 LOCK = HERE / ".cache" / "gateway-session.lock"  # 换令牌时的锁，见 exclusive()
 TIMEOUT = 3  # 秒，一次请求最多等这么久
+BUDGET = 6  # 秒。金额和可用性一共五个请求，加起来最多等这么久，见 fetch_stats()
 UNIT = 1e9  # 接口里的金额以十亿分之一美元计数
 LOW_BALANCE = 50  # 账面余额（美元）低于它，菜单栏图标标红
+LOW_AVAILABILITY = 0.75  # 可用性低于它标红，控制台「模型实时指标」页也是这条线
+COST_TTL = 600  # 秒。金额和已用额度是同一套汇总，每 10 分钟更新一批，过了这么久再查
+LIVE_TTL = 30  # 秒。可用性是实时的，控制台那个页面也是每 30 秒刷一次
+WINDOWS = (1, 7, 30)  # 金额按今天、近 7 天、近 30 天各查一次，对应图表页「今天的模型」和排行的两个区间
+WATCH = ("claude-opus-5-6", "claude-sonnet-5-6", "gpt-6.3-astra", "gpt-6.3-astra-azure", "gpt-6.3-astra-openai")
 EXPIRING = 60  # accessToken 离过期不到这么多秒，就先换了再用
 BEIJING = datetime.timezone(datetime.timedelta(hours=8))  # 控制台按北京时间归天，和 server.py 的 TZ 一致
 
@@ -168,6 +183,40 @@ def money(amount):
     return ("-$" if amount < 0 else "$") + f"{abs(amount):,.2f}"
 
 
+def share(value):
+    """可用性 -> 0~1 的小数。不是 0~1 之间的数（缺数、字符串、越界）返回 None，当成这个窗口里没有请求"""
+    if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 1:
+        return float(value)
+    return None
+
+
+def cost_row(row):
+    """按模型金额接口的一行 -> {"usd", "requests", "failed"}（美元、次、次）。认不出来的返回 None，这个模型不标金额"""
+    try:
+        return {"usd": dollars(row["usedQuota"]), "requests": units(row["requestCount"]),
+                "failed": units(row["failedCount"])}
+    except (ValueError, KeyError, TypeError):
+        return None
+
+
+def live_row(row):
+    """可用性接口的一行 -> (模型名的小写, 可用性)。认不出来的行返回 None：没有模型名，或者可用性不是 0~1 的数也不是空"""
+    if not isinstance(row, dict) or not isinstance(row.get("model"), str):
+        return None
+    value = row.get("availability")
+    if value is not None and share(value) is None:
+        return None
+    return row["model"].strip().lower(), share(value)
+
+
+def age_of(path):
+    """一个缓存文件是多久以前写的（秒）。还没有这个文件是无穷大"""
+    try:
+        return max(0.0, time.time() - path.stat().st_mtime)
+    except OSError:
+        return float("inf")
+
+
 def dashboard():
     """控制台首页，菜单里“打开控制台”的去处"""
     return f"{BASE}/{GROUP}/dashboard"
@@ -212,15 +261,28 @@ def read_cache():
         return {}
 
 
-def today_range(now=None):
-    """今天这个自然日的 [起, 止)，按北京时间，写成接口要的 ISO 时间。止是明天 0 点，不含在内
+def day_range(days, now=None):
+    """今天和前面几天一共 days 天的 [起, 止)，按北京时间，写成接口要的 ISO 时间。止是明天 0 点，不含在内
 
-    控制台前端也是这么算的：start 是今天 0 点，end 是明天 0 点（2026-12-01 读它的
-    utils 包）。给了 now（Unix 时间戳）就是那一刻所在的这一天，测试用。
+    控制台前端也是这么算的：start 是第一天 0 点，end 是明天 0 点（2026-12-01 读它的
+    utils 包；2026-12-23 实测按模型的金额接口也收这种带 +08:00 的写法）。给了 now（Unix
+    时间戳）就是那一刻所在的这一天往前数，测试用。
     """
-    now = datetime.datetime.fromtimestamp(time.time() if now is None else now, BEIJING)
-    start = now.replace(hour=0, minute=0, second=0, microsecond=0)
-    return start.isoformat(), (start + datetime.timedelta(days=1)).isoformat()
+    today = datetime.datetime.fromtimestamp(time.time() if now is None else now, BEIJING).replace(
+        hour=0, minute=0, second=0, microsecond=0)
+    return ((today - datetime.timedelta(days=days - 1)).isoformat(),
+            (today + datetime.timedelta(days=1)).isoformat())
+
+
+def today_range(now=None):
+    """今天这个自然日的 [起, 止)，见 day_range()"""
+    return day_range(1, now)
+
+
+def watched():
+    """要盯着可用性的模型，名字照控制台里的写法。.env 里的 WATCH_MODELS 用逗号隔开，没填就是 WATCH 这几个"""
+    names = [name.strip() for name in os.environ.get("WATCH_MODELS", "").replace("，", ",").split(",")]
+    return tuple(name for name in names if name) or WATCH
 
 
 @contextmanager
@@ -337,8 +399,12 @@ def ask(token, timeout=TIMEOUT):
     return result
 
 
-def quota(timeout=TIMEOUT):
-    """查一次额度，返回 ask() 的结果。拿不到就抛 GatewayError 或它的子类"""
+def configured_session(timeout):
+    """配好了、登录态也在的话返回它（{accessToken, refreshToken}）；accessToken 眼看要过期的，先换了再用
+
+    地址没填或者填得不像网址、没有登录态，抛 NotConfigured；要换又换不了，抛的是 refresh() 里的那几种。
+    平时不发请求，只在要换令牌时才去找登录服务。
+    """
     for url in (BASE, MANAGEMENT):  # 地址没填或者填得不像网址，都当没配置，别拿着它去发请求
         if not url.startswith(("http://", "https://")):
             raise NotConfigured("还没在 .env 里填控制台和登录服务的地址（GATEWAY_URL、GATEWAY_MANAGEMENT_URL）")
@@ -348,18 +414,189 @@ def quota(timeout=TIMEOUT):
     exp = expires_at(session["accessToken"])
     if exp is not None and exp - time.time() < EXPIRING:  # 眼看要过期，先换了再用，省得白吃一次 401
         session = refresh(session, timeout)
+    return session
+
+
+def ask_valid(fetch, timeout, what):
+    """拿一个能用的 accessToken 让 fetch(token, timeout) 去查；服务端不认（401）就换新的登录态再查一次
+
+    fetch 查到了就返回结果，接口回 4xx/5xx 时抛 HTTPError（状态码在 e.code）。这里只管两件事：不是 401
+    的状态码换成 GatewayError；401 换了登录态还是 401，就是登录态失效（SessionExpired）。
+    what 是接口的名字，写进错误消息里。
+    """
+    session = configured_session(timeout)
     try:
-        return ask(session["accessToken"], timeout)
+        return fetch(session["accessToken"], timeout)
     except urllib.error.HTTPError as e:
         if e.code != 401:
-            raise GatewayError(f"额度接口返回 HTTP {e.code}") from None
+            raise GatewayError(f"{what}接口返回 HTTP {e.code}") from None
     session = refresh(session, timeout)  # 服务端不认这个 accessToken，换新的再试一次
     try:
-        return ask(session["accessToken"], timeout)
+        return fetch(session["accessToken"], timeout)
     except urllib.error.HTTPError as e:
         if e.code == 401:
             raise SessionExpired("换了登录态服务端还是不认，重新导入一次") from None
-        raise GatewayError(f"额度接口返回 HTTP {e.code}") from None
+        raise GatewayError(f"{what}接口返回 HTTP {e.code}") from None
+
+
+def quota(timeout=TIMEOUT):
+    """查一次额度，返回 ask() 的结果。拿不到就抛 GatewayError 或它的子类"""
+    return ask_valid(ask, timeout, "额度")
+
+
+def availability(token, timeout=TIMEOUT):
+    """盯着的那几个模型近 5 分钟、近 60 分钟的可用性：{"models": {模型: {"m5", "m60"}}, "updated"}
+
+    和控制台「模型实时指标」页是同一个接口（见文件开头），窗口是它的 windowMinutes。统计的是整个组里
+    所有人的请求，不只是本人的；可用性是 0~1 的小数，没失败的调用占多少。窗口里没有请求的模型接口不
+    返回（2026-12-23 实测），记成 None。一行认不出来就跳过这一行，那个模型当这个窗口没有请求；接口变了、
+    有返回却一行都认不出来，才算整块没拿到（抛 ValueError）。连不上、超时、接口回错误状态码是 OSError，
+    原样往外抛，由 fetch_stats() 处理。
+    """
+    names = watched()
+    result = {name: {} for name in names}
+    for minutes, key in ((5, "m5"), (60, "m60")):
+        per_model = post("/api/v1/stats/requests", token,
+                         {"windowMinutes": minutes, "models": list(names), "skipChannelStats": True,
+                          "group": GROUP}, timeout)["perModel"]
+        if not isinstance(per_model, list):
+            raise TypeError("perModel 不是列表")
+        read = [pair for pair in map(live_row, per_model) if pair]
+        if per_model and not read:
+            raise ValueError("一行都认不出来")
+        by_name = dict(read)
+        for name in names:
+            result[name][key] = by_name.get(name.lower())
+    return {"models": result, "updated": time.strftime("%Y-%m-%d %H:%M:%S")}
+
+
+def model_cost(token, timeout=TIMEOUT):
+    """按模型的金额：{"days": {天数: {模型（小写）: cost_row()}}, "updated"}
+
+    和控制台「用量指标」页「按模型」那张表是同一个接口（见文件开头），WINDOWS 里的几个天数各查一次。
+    金额是网关按你的账号记的 usedQuota，别的设备上用的也在内；没走网关的模型（ZCode 里的 GLM 系列）
+    不在返回里。一行认不出来就跳过这一行，那个模型不标金额；接口变了、有返回却一行都认不出来，才算
+    整块没拿到（抛 ValueError），不然页面上是“没有金额”而不是“没拿到”，看不出接口变了。没有结算请求
+    也没有金额的行也不算——那是网关上的同名列（2026-12-24 看到 glm-5.3-flash 在网关上只有失败的请求），
+    本机那些用量并不经过网关。连不上、超时、接口回错误状态码是 OSError，原样往外抛，由 fetch_stats() 处理。
+    """
+    table = {}
+    for count in WINDOWS:
+        start, end = day_range(count)
+        rows = post("/api/v1/stats/usage-rollup", token,
+                    {"startTime": start, "endTime": end, "groups": [GROUP],
+                     "openIds": [], "tokens": [], "models": [], "channels": [],  # 和控制台页面一样，这些都不筛
+                     "dimension": "model", "orderBy": "usedQuota", "limit": 500, "seriesRows": 0}, timeout)["rows"]
+        if not isinstance(rows, list):
+            raise TypeError("rows 不是列表")
+        found, readable = {}, 0
+        for row in rows:
+            row_cost = cost_row(row) if isinstance(row, dict) and isinstance(row.get("key"), str) else None
+            if row_cost is None:
+                continue
+            readable += 1
+            if row_cost["requests"] or row_cost["usd"]:
+                found[row["key"].strip().lower()] = row_cost
+        if rows and not readable:  # 有返回却一行都读不出来才是接口变了；读得出来但都是 0 的是真的没用
+            raise ValueError("一行都认不出来")
+        table[str(count)] = found
+    return {"days": table, "updated": time.strftime("%Y-%m-%d %H:%M:%S")}
+
+
+def _read_part(path, key):
+    """一个缓存文件里的 {key: 字典, "updated": "年-月-日 时:分:秒"}。文件读不出来、不是 JSON、缺字段、
+    key 底下不是字典，都返回 None（当成从没拿到过）"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return {key: data[key], "updated": data["updated"]} if isinstance(data[key], dict) else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def read_cost():
+    """上一次拿到的按模型金额 {"days", "updated"}（见 model_cost()），没有或者读不出来返回 None"""
+    return _read_part(COST_CACHE, "days")
+
+
+def read_live():
+    """上一次拿到的可用性 {"models", "updated"}（见 availability()），没有或者读不出来返回 None"""
+    return _read_part(LIVE_CACHE, "models")
+
+
+def outdated():
+    """金额和可用性哪一部分过了有效期：{"live"}、{"cost"}、两个都有，或者都没过期（空集）
+
+    期限是 COST_TTL、LIVE_TTL，从缓存文件的修改时间算。菜单栏图标和图表服务两个进程都会查、都会写这两个
+    文件，所以有效期按文件算，不记在进程里。
+    """
+    return {part for part, path, ttl in (("live", LIVE_CACHE, LIVE_TTL), ("cost", COST_CACHE, COST_TTL))
+            if age_of(path) > ttl}
+
+
+def cached_stats():
+    """两个缓存文件里的数 {"cost", "live"}，每一部分带上 state：在有效期内是 ok，过了有效期是 stale（还是上一次的数）"""
+    result = {"cost": read_cost(), "live": read_live()}
+    stale = outdated()
+    for part in ("cost", "live"):
+        if result[part] is not None:
+            result[part]["state"] = "stale" if part in stale else "ok"
+    return result
+
+
+def fetch_stats(timeout=TIMEOUT):
+    """把过了有效期的那部分重新查一遍，记进它的缓存文件。都没过期就不发请求
+
+    拿不到就抛 GatewayError 或它的子类，规则同 quota()。可用性先查：它是实时盯着的，控制台真慢起来、
+    BUDGET 秒内查不完时先保它。查到了的部分当场记下，后面的没查到不牵连它；接口返回的内容认不出来的
+    部分没记，还是过期的，由 stats() 看出来。
+    """
+    parts = outdated()
+    if not parts:
+        return
+
+    def run(token, limit):
+        deadline = time.monotonic() + BUDGET
+        for part, path, fetch in (("live", LIVE_CACHE, availability), ("cost", COST_CACHE, model_cost)):
+            if part not in parts:
+                continue
+            left = min(limit, deadline - time.monotonic())  # 这一个请求最多还能等多久
+            if left <= 0:
+                raise GatewayError("控制台太慢，没查完")
+            try:
+                fresh = fetch(token, left)
+            except urllib.error.HTTPError:
+                raise  # 接口回的错误状态码，交给 ask_valid()：401 去换登录态，别的换成 GatewayError
+            except OSError as e:  # 到这儿的是连不上、超时（HTTPError 也是 OSError，上面先接走了）
+                raise unreachable(e, "控制台") from None
+            except (ValueError, KeyError, TypeError, AttributeError):
+                fresh = None  # 接口变了、内容认不出来：这一部分留着上一次的数
+            if fresh is not None:
+                try:
+                    _save(path, fresh, 0o644)
+                except OSError:
+                    pass  # 记不下来只影响断网时的兜底
+
+    ask_valid(run, timeout, "用量统计")
+
+
+def stats(timeout=TIMEOUT):
+    """菜单栏每次刷新调这个，不抛异常：{"state", "cost", "live", "reason"}
+
+    cost、live 见 model_cost()、availability()，各带一个 state（见 cached_stats()）。外层的 state 是两部分的
+    汇总：都在有效期内才是 ok，否则是 stale，reason 说明哪部分为什么没拿到新的。expired 和 unconfigured
+    只有 state 和 reason。
+    """
+    reason = ""
+    try:
+        fetch_stats(timeout)
+    except GatewayError as e:
+        if e.state in ("expired", "unconfigured"):
+            return {"state": e.state, "cost": None, "live": None, "reason": str(e)}
+        reason = str(e)
+    result = cached_stats()
+    stale = outdated()  # 查过了还过期：要么上面抛了错，要么接口返回的内容认不出来、没记下来
+    return {"state": "stale" if stale else "ok", **result,
+            "reason": reason or ("用量统计接口返回的内容认不出来" if stale else "")}
 
 
 def current():
@@ -396,22 +633,67 @@ def login():
           "运行 .venv/bin/python gateway.py 看一眼数对不对")
 
 
+def avail_text(value):
+    """可用性 -> "88.9%"，这个窗口里没有请求（None）是 "—"。都是 6 个字符宽，上下几行列在一起才对得齐"""
+    return "     —" if value is None else f"{value * 100:5.1f}%"
+
+
+def moment(stamp):
+    """接口给的“年-月-日 时:分:秒”：今天的只留时分，不是今天的带上月日"""
+    date, clock = stamp.split()
+    return clock[:5] if date == time.strftime("%Y-%m-%d") else f"{date[5:]} {clock[:5]}"
+
+
+def stats_lines(stats):
+    """直接运行本脚本时，额度后面再打的几行：盯着的模型的可用性，各模型今天、近 7 天、近 30 天的金额
+
+    输入是 stats() 的结果。哪部分是上一次的数、或者没拿到，抬头里写明。
+    """
+    lines = []
+    live, cost, reason = stats.get("live"), stats.get("cost"), stats.get("reason", "")
+    if live:
+        lines.append(f"模型可用性 · 没拿到新的（{reason}），下面是 {moment(live['updated'])} 的数"
+                     if live["state"] == "stale" else
+                     f"模型可用性 · 近 5 分钟 / 近 60 分钟 · 更新于 {moment(live['updated'])}")
+        for name, value in live["models"].items():
+            lines.append(f"  {name:<24}{avail_text(value.get('m5'))} {avail_text(value.get('m60'))}")
+    elif stats.get("state") == "stale":
+        lines.append(f"模型可用性  拿不到（{reason}）")
+    if cost:
+        table = cost["days"]
+        lines.append(f"按模型金额 · 近 7 天最多的 8 个 · 没拿到新的（{reason}），下面是 {moment(cost['updated'])} 的数"
+                     if cost["state"] == "stale" else
+                     f"按模型金额（美元）· 近 7 天最多的 8 个 · 更新于 {moment(cost['updated'])}")
+        lines.append(f"  {'模型':<22}{'今天':>8}{'近 7 天':>8}{'近 30 天':>8}")
+        week = table.get("7", {})
+        names = set().union(*table.values()) if table else set()
+        for name in sorted(names, key=lambda n: -week.get(n, {}).get("usd", 0))[:8]:
+            cells = [table.get(window, {}).get(name) for window in ("1", "7", "30")]
+            lines.append(f"  {name:<22}" + "".join("         —" if c is None else f"{money(c['usd']):>10}"
+                                                   for c in cells))
+    return lines
+
+
 def main():
     sys.stdout.reconfigure(encoding="utf-8")
     if "--login" in sys.argv[1:]:
         login()
         return
     result = current()
-    if "remain" in result:
-        lines = [f"账面余额  {money(result['remain'])}", f"已用额度  {money(result['used'])}",
-                 f"今日已用  {money(result['today_used']) if result.get('today_used') is not None else '拿不到'}"]
-        if result["state"] == "ok":
-            print("\n".join(lines + [f"更新于    {result['updated']}"]))
-            return
-        print(f"{result['reason']}，下面是 {result['updated']} 拿到的数\n" + "\n".join(lines))
-    else:
+    if "remain" not in result:
         print(result["reason"])
-    sys.exit(1)
+        sys.exit(1)
+    lines = [f"账面余额  {money(result['remain'])}", f"已用额度  {money(result['used'])}",
+             f"今日已用  {money(result['today_used']) if result.get('today_used') is not None else '拿不到'}"]
+    if result["state"] != "ok":
+        lines.insert(0, f"{result['reason']}，下面是 {result['updated']} 拿到的数")
+    try:  # 可用性和金额只是顺带打的，出什么岔子都不影响额度和退出码
+        extra = stats_lines(stats())
+    except Exception as e:  # noqa: BLE001
+        extra = [f"模型可用性和金额读取失败（{type(e).__name__}）"]
+    print("\n".join([*lines, f"更新于    {result['updated']}", *extra]))
+    if result["state"] != "ok":
+        sys.exit(1)
 
 
 if __name__ == "__main__":
