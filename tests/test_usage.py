@@ -5,7 +5,8 @@
     .venv/bin/python -B -m unittest discover -s tests -v
 
 不读本机真实的用量：用量库、Codex 和 Claude Code 的记录都是现造的临时文件，
-日期按“今天”往前推算，哪天跑结果都一样。网关额度那一段打的是测试里现起的假控制台，
+日期按“今天”往前推算，机器的时区也先钉成北京时间，哪天跑、在哪个时区的机器上跑结果都一样。
+网关额度那一段打的是测试里现起的假控制台，
 控制台的登录态也放临时目录，不碰真的登录态，也不连外网。
 """
 import base64
@@ -33,6 +34,12 @@ import urllib.request
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest import mock
+
+# 被测的 menubar.clock()、gateway.moment() 用机器本地时区判断「今天」，这里造的数据却是按北京时间算的
+# （下面的 day()、moment()）。先把机器的时区钉成北京时间，两边才是同一天：GitHub 的 CI 跑在 UTC 的机器上，
+# 不钉的话北京时间 0 点到 8 点之间跑，「更新于」带不带月日的那几条断言必挂（2026-12-25 踩过）
+os.environ["TZ"] = "Asia/Shanghai"
+time.tzset()
 
 BASE = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(BASE))
