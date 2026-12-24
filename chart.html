@@ -61,7 +61,7 @@ h2.gap { margin-top: 10px; }
 .tr { flex: 1; height: 8px; border-radius: 4px; background: var(--line); overflow: hidden; }
 .tr b { display: block; height: 100%; border-radius: 4px; }
 .sub { color: var(--muted); font-size: 11px; white-space: nowrap; font-variant-numeric: tabular-nums; }
-.usd { color: var(--text); font-weight: 600; }  /* 每行的金额：GLM 网关记的美元数，比旁边的小字重一点 */
+.usd { color: var(--text); font-weight: 600; }  /* GLM 网关记的美元数：行右端、占比之前，比旁边的占比重一点 */
 /* 几个工具都用过的模型：小字后面每个工具一个色点，颜色和工具图例一致，各占多少写在行的悬停提示里 */
 .sub i { display: inline-block; width: 7px; height: 7px; border-radius: 2px; margin-left: 4px; vertical-align: middle; }
 /* 页面自己画的悬停提示（脚本末尾）：SwiftBar 浮层里的网页不弹系统自带的 title 提示 */
@@ -391,16 +391,16 @@ function mainOption(dates, keys) {
 // note 是并成「其他」的那行开头的一句（其余几个模型）。
 // split 是这个模型分别被哪些工具用了、各占多少（toolSplit 的结果）：几个工具都用过的，小字后面
 // 每个工具一个色点，各占多少写进悬停提示（data-tip，页面自己画的那种）。占比写在条旁边的话，条会被挤得只剩一小截
-// cost 是这个模型在这段天数里 GLM 网关记的金额（costOf 的结果，「其他」那行是 costSum 加出来的），
-// 有就写在小字里，悬停提示里带上结算请求数和失败数
+// cost 是这个模型在这段天数里 GLM 网关记的金额（costOf 的结果，「其他」那行是 costSum 加出来的）。
+// 行右端是金额，占比挪到小字里：金额比占比要看得紧。没有金额的行右端还是占比。悬停提示里带结算请求数和失败数
 function rankRow(name, color, width, r, share, note, split, cost) {
   const tip = (split || []).map(x => `${x.tool} ${x.share}`).join(" + ");
   const dots = (split || []).map(x => `<i style="background:${TOOL_COLOR[x.tool] || OTHER_COLOR}"></i>`).join("");
-  // 条右边的小字：那一句、金额，最后是色点。一样都没有就不留这个位置，条占满一行
-  const sub = [note, cost ? `<span class="usd">${money(cost.usd)}</span>` : ""].filter(Boolean).join(" · ") + dots;
+  // 条右边的小字：那一句、占比（行右端让给金额的时候），最后是色点。一样都没有就不留这个位置，条占满一行
+  const sub = [note, cost ? share : ""].filter(Boolean).join(" · ") + dots;
   return `<div class="rk" data-tip="${name} · ${fmt(total(r))} tokens${tip ? " · " + tip : ""}${costTip(cost)}">
     <div class="l1"><span class="nm"><i style="background:${color}"></i><span>${name}</span></span>
-    <span class="vl"><b>${fmt(total(r))}</b> <span class="muted">${share}</span></span></div>
+    <span class="vl"><b>${fmt(total(r))}</b> ${cost ? `<span class="usd">${money(cost.usd)}</span>` : `<span class="muted">${share}</span>`}</span></div>
     <div class="l2"><span class="tr"><b style="width:${width}%;background:${color}"></b></span>${sub ? `<span class="sub">${sub}</span>` : ""}</div>
   </div>`;
 }
@@ -418,12 +418,14 @@ function rankList(dates, keys) {
   const grand = rows.reduce((s, k) => s + total(k.r), 0);
   const top = rows.length ? total(rows[0].r) : 1;  // 条的长短按第一名算；这段时间没用量时一行都没有
   const word = kindName();
-  // 按工具看时，每个工具下面接着列出它最常用的几个模型，颜色和「按模型」视图里是同一个；模型名后面是它在网关的金额
+  // 按工具看时，每个工具下面接着列出它最常用的几个模型，颜色和「按模型」视图里是同一个；模型名后面是 token 数、
+  // 它在网关的金额、占比（和上面排行的行同一个顺序，这里没有条和小字，三个并排写）
   const colors = colorMap(dates);
   const nested = tool => modelsOfTool(tool, dates).slice(0, 4).map(x => {
     const cost = costOf(x.name, state.days);
+    const share = pct(x.v, total(rows.find(k => k.name === tool).r));
     return `<div class="rk nested"><span class="nm"><i style="background:${colors.get(x.name)}"></i><span>${x.name}</span></span>
-     <span class="vl"><b>${fmt(x.v)}</b> <span class="muted">${pct(x.v, total(rows.find(k => k.name === tool).r))}</span>${cost ? ` <span class="usd">${money(cost.usd)}</span>` : ""}</span></div>`;
+     <span class="vl"><b>${fmt(x.v)}</b>${cost ? ` <span class="usd">${money(cost.usd)}</span>` : ""} <span class="muted">${share}</span></span></div>`;
   }).join("");
   document.getElementById("rank").innerHTML = rows.map(k => {
     const v = total(k.r);
