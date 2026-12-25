@@ -149,9 +149,19 @@ body.skinned .card, body.skinned .tabs, body.skinned .foot {
 .skin-opt.on .tick { visibility: visible; }
 /* 背景浓淡：往右拖卡片更透、图更明显。没有背景图的皮肤（跟随系统）没有可调的，这一行不出现 */
 .skin-density { display: flex; align-items: center; gap: 8px; margin-top: 5px; padding: 8px 10px 5px;
-                border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); white-space: nowrap; cursor: default; }
+                border-top: 1px solid var(--line); font-size: 12px; color: var(--muted); white-space: nowrap;
+                cursor: default; user-select: none; }
 .skin-density[hidden] { display: none; }
-.skin-density input { flex: 1; min-width: 96px; margin: 0; accent-color: var(--accent, #0284c7); cursor: pointer; }
+/* 滑杆是自己画的，不用原生控件：一根轨道加一个圆滑块，按在滑块上还是轨道上都接着拖。--t 是浓淡（0 到 1）；
+   滑块的中心从轨道这头走到那头，所以它挪的距离是宽度减去滑块的 16 像素 */
+.slider { position: relative; flex: 1; min-width: 96px; height: 20px; outline: none; cursor: pointer; touch-action: none; }
+.slider::before { content: ""; position: absolute; left: 8px; right: 8px; top: 8px; height: 4px; border-radius: 2px;
+                  background: linear-gradient(to right, var(--accent, #0284c7) calc(var(--t, .43) * 100%), var(--line) 0); }
+.slider::after { content: ""; position: absolute; top: 2px; width: 16px; height: 16px; border-radius: 50%;
+                 left: calc(var(--t, .43) * 100% - var(--t, .43) * 16px);
+                 background: var(--tip, var(--card)); border: 2px solid var(--accent, #0284c7); box-sizing: border-box;
+                 box-shadow: 0 1px 3px rgba(0, 0, 0, .25); }
+.slider:focus-visible::after { box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent, #0284c7) 40%, transparent); }
 </style>
 </head>
 <body>
@@ -170,9 +180,9 @@ body.skinned .card, body.skinned .tabs, body.skinned .foot {
       <button class="skin-btn" id="skin-btn" aria-haspopup="menu" aria-expanded="false"></button>
       <div class="skin-menu" id="skin-menu" role="menu" hidden>
         <div id="skin-list"></div>
-        <label class="skin-density" id="skin-density" data-tip="背景图露出来多少：往右卡片更透，图更明显。拖着先看效果，松手记下来">
-          <b>背景</b> 淡 <input type="range" id="skin-range" min="0" max="100" step="1"> 浓
-        </label>
+        <div class="skin-density" id="skin-density" data-tip="背景图露出来多少：往右卡片更透，图更明显。按住拖着先看效果，松手记下来">
+          <b>背景</b> 淡 <span class="slider" id="skin-range" role="slider" tabindex="0" aria-label="背景浓淡" aria-valuemin="0" aria-valuemax="100"></span> 浓
+        </div>
       </div>
     </div>
     <span class="muted" id="updated"></span>
@@ -587,7 +597,7 @@ const BASE_VARS = ["--bg", "--card", "--text", "--muted", "--line", "--hover", "
 let written = [];  // 上一套皮肤往行内样式里写过的变量
 
 // 换皮肤：把这套皮肤的颜色写进 CSS 变量，图表用的三个工具的色阶换成它的，按背景浓淡写卡片的透明度，
-// 右上角的按钮写上它的名字、下拉里照着重画一遍。
+// 右上角的按钮写上它的名字、下拉里那根滑杆挪到当前的浓淡上。
 // 先清掉上一套写过的，再写这套的：这套没写的变量就用样式表里「跟随系统」的值。
 // 这套皮肤写死了固定深色的就用它 dark 那套颜色，不然跟着系统的深浅。调用之后要 render() 才重画
 function applySkin() {
@@ -615,12 +625,11 @@ function applySkin() {
   TOOL_COLOR = Object.fromEntries(Object.entries(TOOL_SHADES).map(([tool, s]) => [tool, s[0]]));
   OTHER_COLOR = shades.other || "#94a3b8";
   skinBtn.textContent = skin ? `${skin.emoji} ${skin.name}` : "";
-  drawSkinMenu(tone);
+  showDensity(tone);
 }
 
-// 右上角的下拉里有什么：所有的皮肤一套一行，选中的那行打勾；下面是背景浓淡的滑杆，
-// 当前这套没有背景图（跟随系统）时就没有可调的，这一行不出现
-function drawSkinMenu(tone) {
+// 右上角的下拉里的皮肤列表：所有的皮肤一套一行，选中的那行打勾。选的皮肤换了才重画
+function drawSkinMenu() {
   skinList.replaceChildren(...(state.skins || []).map(s => {
     const on = s.id === state.skin?.id;
     const row = document.createElement("button");
@@ -640,8 +649,14 @@ function drawSkinMenu(tone) {
     row.append(tick);
     return row;
   }));
+}
+
+// 下拉里那根背景浓淡的滑杆。当前这套没有背景图（跟随系统）时就没有可调的，这一行不出现；
+// 有的话滑块挪到当前的浓淡上。拖着滑杆时每挪一下都走到这儿，只改一个变量，不重画别的
+function showDensity(tone) {
   skinDensity.hidden = !state.skin?.bg?.[tone];
-  skinRange.value = state.density;
+  skinRange.style.setProperty("--t", state.density / 100);
+  skinRange.setAttribute("aria-valuenow", state.density);
 }
 
 // 服务端给的（/skins 的内容）。以服务端记的为准：选中的那套、浓淡和现在不一样才换。
@@ -659,6 +674,7 @@ function useSkins(listing, seen) {
   state.skin = skin;
   state.density = density;
   applySkin();
+  drawSkinMenu();
 }
 
 // 把改动告诉服务端记下来。页面是先换的；没记上的话下一次取数会回到服务端记的那套。
@@ -687,6 +703,7 @@ skinMenu.addEventListener("click", e => {
   if (next.id === state.skin?.id) return;
   state.skin = next;
   applySkin();
+  drawSkinMenu();
   render();
   saveSkin({ id: next.id });
 });
@@ -699,18 +716,49 @@ function haloChart() {
   const series = chart.getOption().series.map(s => s.name === "合计" ? { label: halo() } : {});
   chart.setOption({ legend: { textStyle: halo() }, xAxis: { axisLabel: halo() }, yAxis: { axisLabel: halo() }, series });
 }
-// 背景浓淡：拖着的时候只改页面看效果，松手了再记到服务端。拖的时候压住取数送来的值，免得正拖着被换回去；
-// 万一松手的事件没来（拖着一半浮层被关了），两秒后放开
-let holdTimer;
-skinRange.addEventListener("input", () => {
-  state.density = +skinRange.value;
+// 背景浓淡的滑杆是自己画的，靠指针事件拖：按下就跳到按的地方，之后一直跟着指针走，按在滑块上还是轨道上都一样，
+// 拖出两头也不会丢（按下以后指针就归滑杆管了）。拖的时候只改页面看效果，松手了再记到服务端。
+// 拖的时候压住取数送来的值，免得正拖着被换回去；万一一直没等到松手（拖着一半浮层被关了），两秒后放开
+let holdTimer, held = null;  // held：正拖着的那个指针，没拖着的时候是 null
+function densityAt(clientX) {  // 指针横着的位置换成浓淡：滑块中心到两头为止（8、16 是 .slider 里的轨道和滑块的宽度）
+  const box = skinRange.getBoundingClientRect();
+  return Math.max(0, Math.min(100, Math.round(100 * (clientX - box.left - 8) / (box.width - 16))));
+}
+function setDensity(value) {
+  state.density = value;
   applySkin();
   haloChart();
+}
+function holdDensity() {
   state.saving = true;
   clearTimeout(holdTimer);
   holdTimer = setTimeout(() => { state.saving = false; }, 2000);
+}
+function endDensity() { clearTimeout(holdTimer); saveSkin({ density: state.density }); }
+skinRange.addEventListener("pointerdown", e => {
+  if (!e.isPrimary || e.button !== 0) return;
+  // 不拦鼠标按下：让它照常把焦点交给滑杆，点完直接按方向键也能调。按下去指针就归滑杆管，
+  // 拖出滑块、拖出下拉都还发给它；旁边的字选不中是 .skin-density 的 user-select 管的
+  skinRange.setPointerCapture(e.pointerId);
+  held = e.pointerId;
+  setDensity(densityAt(e.clientX));
+  holdDensity();
 });
-skinRange.addEventListener("change", () => { clearTimeout(holdTimer); saveSkin({ density: +skinRange.value }); });
+skinRange.addEventListener("pointermove", e => { if (held === e.pointerId) setDensity(densityAt(e.clientX)); });
+// 松手、被打断（系统手势之类抢走了指针）、或者滑杆不再攥着这个指针了，都算松手
+for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) skinRange.addEventListener(type, e => {
+  if (held !== e.pointerId) return;
+  held = null;
+  endDensity();
+});
+// 键盘上也能调：焦点在滑杆上时，上下左右一次一格，Home、End 到两头。每按一下记一下
+skinRange.addEventListener("keydown", e => {
+  const next = { ArrowLeft: state.density - 1, ArrowDown: state.density - 1, ArrowRight: state.density + 1, ArrowUp: state.density + 1, Home: 0, End: 100 }[e.key];
+  if (next === undefined) return;
+  e.preventDefault();  // 上下键别去滚动页面
+  setDensity(Math.max(0, Math.min(100, next)));
+  saveSkin({ density: state.density });
+});
 
 function render() {
   if (!state.data) return;
